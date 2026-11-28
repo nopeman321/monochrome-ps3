@@ -12,6 +12,7 @@
 
 #include "monochrome.h"
 #include "ui_theme.h"
+#include "ui_i18n.h"
 #include "gfx_engine.h"
 #include "app_state.h"
 #include "audio_engine.h"
@@ -65,27 +66,9 @@ void player_dock_render(int sw, int sh, long frame)
         gfx_draw_text(mc_x, mc_y, "MC", 18.0f, TH_TEXT_DIM);
     }
 
-    /* ── Derecha: leyendas de glifos DualShock 3 ───────────────── */
-    int glyph_x = virt_w - 240;            /* 1680 */
-    int glyph_y = dock_y + 11;
-    int glyph_line_h = 15;
-
-    /* Separador vertical entre reproductor y controles */
-    gfx_draw_rect(glyph_x - 24, dock_y + 12, 1, dock_h - 24, TH_BORDER);
-
-    gfx_draw_text(glyph_x, glyph_y, "L1/R1 TABS", 11.0f, TH_TEXT_DIM);
-    glyph_y += glyph_line_h;
-    gfx_draw_text(glyph_x, glyph_y, "L2/R2 SCRUB", 11.0f, TH_TEXT_DIM);
-    glyph_y += glyph_line_h;
-    gfx_draw_text(glyph_x, glyph_y, "X PLAY/PAUSE", 11.0f, TH_TEXT_DIM);
-    glyph_y += glyph_line_h;
-    gfx_draw_text(glyph_x, glyph_y, "[] VISUALIZER", 11.0f, TH_TEXT_DIM);
-    glyph_y += glyph_line_h;
-    gfx_draw_text(glyph_x, glyph_y, "TRIANGLE QUEUE", 11.0f, TH_TEXT_DIM);
-
     /* ── Centro: ARTISTA - TITULO + animacion EQ + linea de tiempo ─── */
     int info_x = cover_x + cover_size + 24;  /* 116 */
-    int content_max_x = glyph_x - 40;       /* 1640 - margen antes del separador */
+    int content_max_x = virt_w - 40;         /* Margen derecho limpio sin texto de controles */
 
     if (has_track) {
         int row1_y = dock_y + 16;
@@ -163,17 +146,17 @@ void player_dock_render(int sw, int sh, long frame)
             /* Linea de tiempo horizontal */
             int bar_x = info_x + (time_cur_w > 0 ? time_cur_w : 50) + 16;
             int bar_end_x = time_tot_x - 16;
-            int bar_w = bar_end_x - bar_x;
+            int prog_bar_w = bar_end_x - bar_x;
             int bar_h = 6;
             int bar_y = row2_y + 3;
 
-            if (bar_w > 50) {
+            if (prog_bar_w > 50) {
                 /* Fondo y ranura de la barra */
-                gfx_draw_rect(bar_x, bar_y, bar_w, bar_h, TH_SURFACE_2);
-                gfx_draw_rect(bar_x, bar_y, bar_w, 1, TH_BORDER);
+                gfx_draw_rect(bar_x, bar_y, prog_bar_w, bar_h, TH_SURFACE_2);
+                gfx_draw_rect(bar_x, bar_y, prog_bar_w, 1, TH_BORDER);
 
                 /* Progreso reproducido */
-                int fill_w = (int)(progress * (float)bar_w);
+                int fill_w = (int)(progress * (float)prog_bar_w);
                 if (fill_w > 0) {
                     gfx_draw_rect(bar_x, bar_y, fill_w, bar_h, TH_ACCENT);
                 }
@@ -181,13 +164,13 @@ void player_dock_render(int sw, int sh, long frame)
                 /* Cabezal / cursor de reproduccion */
                 int pip_x = bar_x + fill_w - 3;
                 if (pip_x < bar_x) pip_x = bar_x;
-                if (pip_x > bar_x + bar_w - 6) pip_x = bar_x + bar_w - 6;
+                if (pip_x > bar_x + prog_bar_w - 6) pip_x = bar_x + prog_bar_w - 6;
                 gfx_draw_rect(pip_x, bar_y - 3, 6, bar_h + 6, TH_ACCENT);
                 gfx_draw_rect(pip_x + 1, bar_y - 2, 4, bar_h + 4, TH_ACCENT_LT);
             }
         }
     } else {
-        gfx_draw_text(info_x, dock_y + 24, "Ningun tema seleccionado", 16.0f, TH_TEXT);
-        gfx_draw_text(info_x, dock_y + 54, "Pulsa X en la lista para reproducir", 13.0f, TH_TEXT_DIM);
+        gfx_draw_text(info_x, dock_y + 24, ui_tr(STR_DOCK_NONE_SELECTED), 16.0f, TH_TEXT);
+        gfx_draw_text(info_x, dock_y + 54, ui_tr(STR_DOCK_PRESS_TO_PLAY), 13.0f, TH_TEXT_DIM);
     }
 }

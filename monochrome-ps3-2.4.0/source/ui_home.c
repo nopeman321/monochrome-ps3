@@ -8,6 +8,7 @@
 #include "gfx_engine.h"
 #include "ui_theme.h"
 #include "ui_components.h"
+#include "ui_i18n.h"
 #include "ui_shell.h"
 #include "ui_search.h"
 #include "cover_art.h"
@@ -26,59 +27,63 @@ void ui_home_init(void) {
 static void render_hero(int x, int y, int w, int h, const AppTrack *track) {
     gfx_draw_rect(x, y, w, h, TH_SURFACE);
     gfx_draw_rect_outline(x, y, w, h, TH_BORDER, 1.0f);
-    gfx_draw_text(x + 20, y + 14, "DESTACADO //", 13.0f, TH_TEXT_DIM);
+    gfx_draw_text(x + 20, y + 12, ui_tr(STR_HOME_FEATURED), 13.0f, TH_TEXT_DIM);
 
-    int cx = x + 24;
-    int cy = y + 36;
-    int csize = 180;
+    int csize = 128;
+    int cx = x + 48;
+    int cy = y + 60;
     if (track && track->cover_url[0]) {
         GfxTexture tex;
         if (cover_art_get_texture(track->cover_url, &tex) && tex.uploaded) {
             gfx_draw_sprite(&tex, cx, cy, csize, csize, 0, 0, 1, 1, 0xFFFFFFFF);
-            gfx_draw_rect_outline(cx, cy, csize, csize, TH_BORDER, 1.0f);
         } else {
             gfx_draw_rect(cx, cy, csize, csize, TH_SURFACE_2);
-            gfx_draw_rect_outline(cx, cy, csize, csize, TH_BORDER, 1.0f);
             char init[4] = {0};
             if (track->title[0]) init[0] = (char)toupper((unsigned char)track->title[0]);
             else init[0] = '?';
-            int init_size = 48;
+            int init_size = 40;
             gfx_draw_text(cx + (csize - init_size) / 2, cy + (csize - init_size) / 2, init, (float)init_size, TH_TEXT_DIM);
             cover_art_load(track->cover_url, g_app_state.cover_mode);
         }
     } else {
         gfx_draw_rect(cx, cy, csize, csize, TH_SURFACE_2);
-        gfx_draw_rect_outline(cx, cy, csize, csize, TH_BORDER, 1.0f);
-        int mc_size = 48;
+        int mc_size = 40;
         gfx_draw_text(cx + (csize - mc_size * 2) / 2, cy + (csize - mc_size) / 2, "MC", (float)mc_size, TH_TEXT_DIM);
     }
+    ui_draw_cover_frame((float)cx, (float)cy, (float)csize, TH_BORDER_LT);
 
-    const char *badge = audio_engine_is_playing() ? "[ EN REPRODUCCION ]" : "[ LISTO // FLAC ]";
+    int info_x = cx + csize + 44;
+    const char *badge = audio_engine_is_playing() ? ui_tr(STR_HOME_BADGE_PLAYING) : ui_tr(STR_HOME_BADGE_READY);
     uint32_t badge_color = audio_engine_is_playing() ? TH_ACCENT_LT : TH_TEXT_DIM;
-    gfx_draw_text(cx + csize + 28, cy + 8, badge, 12.0f, badge_color);
+    gfx_draw_text(info_x, y + 40, badge, 12.0f, badge_color);
 
     const char *title = (track && track->title[0]) ? track->title : "Monochrome Music";
-    const char *artist = (track && track->artist[0]) ? track->artist : "PS3 High Resolution Audio";
-    const char *album = (track && track->album[0]) ? track->album : "Lossless FLAC Streamer";
+    const char *artist = (track && track->artist[0]) ? track->artist : ui_tr(STR_HOME_DEFAULT_ARTIST);
+    const char *album = (track && track->album[0]) ? track->album : ui_tr(STR_HOME_DEFAULT_ALBUM);
 
-    gfx_draw_text_clipped(cx + csize + 28, cy + 32, (float)(w - csize - 80), title, 22.0f, TH_TEXT);
-    gfx_draw_text_clipped(cx + csize + 28, cy + 64, (float)(w - csize - 80), artist, 16.0f, TH_TEXT_DIM);
-    gfx_draw_text_clipped(cx + csize + 28, cy + 92, (float)(w - csize - 80), album, 14.0f, TH_BORDER_LT);
+    gfx_draw_text_clipped(info_x, y + 64, (float)(w - (info_x - x) - 24), title, 22.0f, TH_TEXT);
+    gfx_draw_text_clipped(info_x, y + 96, (float)(w - (info_x - x) - 24), artist, 16.0f, TH_TEXT_DIM);
+    gfx_draw_text_clipped(info_x, y + 124, (float)(w - (info_x - x) - 24), album, 14.0f, TH_BORDER_LT);
 
-    /* Badges tecnicos */
-    int bx = cx + csize + 28;
-    int by = cy + 126;
+    /* Badges tecnicos (dimensionados dinamicamente segun escala de fuente) */
+    int bx = info_x;
+    int by = y + 162;
+    float fscale = gfx_get_font_scale();
 
-    int b1_w = 256;
+    const char *b1_txt = "FLAC 48kHz / 24-bit";
+    int b1_w = (int)((float)strlen(b1_txt) * 12.0f * fscale) + 28;
+    if (b1_w < 256) b1_w = 256;
     gfx_draw_rect(bx, by, b1_w, 26, TH_SURFACE_2);
     gfx_draw_rect_outline(bx, by, b1_w, 26, TH_BORDER, 1.0f);
-    gfx_draw_text(bx + 14, by + 6, "FLAC 48kHz / 24-bit", 12.0f, TH_TEXT);
+    gfx_draw_text(bx + 14, by + 6, b1_txt, 12.0f, TH_TEXT);
 
+    const char *b2_txt = "BIT-PERFECT";
     int b2_x = bx + b1_w + 16;
-    int b2_w = 160;
+    int b2_w = (int)((float)strlen(b2_txt) * 12.0f * fscale) + 28;
+    if (b2_w < 160) b2_w = 160;
     gfx_draw_rect(b2_x, by, b2_w, 26, TH_SURFACE_2);
     gfx_draw_rect_outline(b2_x, by, b2_w, 26, TH_BORDER, 1.0f);
-    gfx_draw_text(b2_x + 14, by + 6, "BIT-PERFECT", 12.0f, TH_TEXT_DIM);
+    gfx_draw_text(b2_x + 14, by + 6, b2_txt, 12.0f, TH_TEXT_DIM);
 
     /* Mini barras reactivas en el Hero con contenedor dedicado */
     int spec_box_x = b2_x + b2_w + 16;
@@ -117,17 +122,25 @@ static void render_lanes(int x, int y, int w, int h) {
     const AppTrack *items = app_state_get_tab_items(g_app_state.active_top_tab, &count, &heading);
 
     if (count <= 0) {
-        gfx_draw_rect(x, y, w, 110, TH_SURFACE);
-        gfx_draw_rect_outline(x, y, w, 110, TH_BORDER, 1.0f);
-        gfx_draw_text(x + 24, y + 28, "[ ! ] NO HAY ELEMENTOS EN ESTA PESTANA", 16.0f, TH_TEXT);
-        gfx_draw_text(x + 24, y + 64, "Cambia de pestana con [L1/R1] o ve a BUSCAR para explorar catalogo.", 13.0f, TH_TEXT_DIM);
+        gfx_draw_rect(x, y, w, 116, TH_SURFACE);
+        gfx_draw_rect_outline(x, y, w, 116, TH_BORDER, 1.0f);
+        gfx_draw_text(x + 24, y + 24, ui_tr(STR_HOME_EMPTY_TITLE), 16.0f, TH_TEXT);
+        float hx = (float)(x + 24);
+        float gy = (float)(y + 56);
+        float ty = gy + (36.0f - 13.0f * gfx_get_font_scale()) * 0.5f;
+        hx += (float)gfx_draw_text(hx, ty, ui_tr(STR_HOME_EMPTY_SUB_PREFIX), 13.0f, TH_TEXT_DIM) + 10.0f;
+        ui_draw_ds3_glyph(DS3_GLYPH_L1, hx, gy, 36.0f, 36.0f, TH_TEXT);
+        hx += 40.0f;
+        ui_draw_ds3_glyph(DS3_GLYPH_R1, hx, gy, 36.0f, 36.0f, TH_TEXT);
+        hx += 46.0f;
+        gfx_draw_text(hx, ty, ui_tr(STR_HOME_EMPTY_SUB_MID), 13.0f, TH_TEXT_DIM);
         return;
     }
 
     if (s_lane_cursor >= count) s_lane_cursor = count - 1;
     if (s_lane_cursor < 0) s_lane_cursor = 0;
 
-    gfx_draw_text(x, y - 24, heading ? heading : "PISTAS DISPONIBLES //", 15.0f, TH_TEXT);
+    gfx_draw_text(x, y - 24, heading ? heading : ui_tr(STR_HEADING_TRACKS), 15.0f, TH_TEXT);
 
     int row_h = 50;
     int visible = (h - 30) / row_h;
@@ -184,8 +197,17 @@ void ui_home_render(void) {
     render_hero(cx, cy, content_w, 230, hero);
 
     int lanes_y = cy + 260;
-    int lanes_h = mh - 280;
+    int lanes_h = mh - 322;
     render_lanes(cx, lanes_y, content_w, lanes_h);
+
+    float hy = (float)(y1 - 42);
+    float hx = (float)cx;
+    hx += ui_draw_glyph_hint(DS3_GLYPH_CROSS, hx, hy, 36.0f, ui_tr(STR_HOME_HINT_PLAY), 12.0f, TH_TEXT, TH_TEXT_DIM) + 26.0f;
+    ui_draw_ds3_glyph(DS3_GLYPH_L1, hx, hy, 36.0f, 36.0f, TH_TEXT);
+    hx += 40.0f;
+    hx += ui_draw_glyph_hint(DS3_GLYPH_R1, hx, hy, 36.0f, ui_tr(STR_HOME_HINT_TABS), 12.0f, TH_TEXT, TH_TEXT_DIM) + 26.0f;
+    hx += ui_draw_glyph_hint(DS3_GLYPH_SQUARE, hx, hy, 36.0f, ui_tr(STR_HOME_HINT_VIZ), 12.0f, TH_TEXT, TH_TEXT_DIM) + 26.0f;
+    ui_draw_glyph_hint(DS3_GLYPH_TRIANGLE, hx, hy, 36.0f, ui_tr(STR_HOME_HINT_QUEUE), 12.0f, TH_TEXT, TH_TEXT_DIM);
 }
 
 void ui_home_handle_input(InputAction act) {

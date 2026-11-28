@@ -6,6 +6,8 @@
 #include "app_state.h"
 #include "gfx_engine.h"
 #include "ui_theme.h"
+#include "ui_components.h"
+#include "ui_i18n.h"
 #include "cover_art.h"
 #include "audio_engine.h"
 
@@ -105,13 +107,13 @@ void ui_queue_render(void)
     gfx_draw_rect(panel_x, 0.0f, 2.0f, panel_h, TH_BORDER);
 
     /* Header */
-    gfx_draw_text(panel_x + 24.0f, 36.0f, "COLA DE REPRODUCCION //", 16.0f, TH_TEXT);
+    gfx_draw_text(panel_x + 24.0f, 36.0f, ui_tr(STR_QUEUE_HEADER), 16.0f, TH_TEXT);
 
     if (g_app_state.queue_count == 0) {
-        gfx_draw_text(panel_x + 24.0f, 64.0f, "0 pistas en lista", 13.0f, TH_TEXT_DIM);
+        gfx_draw_text(panel_x + 24.0f, 64.0f, ui_tr(STR_QUEUE_COUNT_ZERO), 13.0f, TH_TEXT_DIM);
     } else {
-        char cnt_str[32];
-        snprintf(cnt_str, sizeof(cnt_str), "%u pistas preparadas", (unsigned int)g_app_state.queue_count);
+        char cnt_str[48];
+        snprintf(cnt_str, sizeof(cnt_str), ui_tr(STR_QUEUE_COUNT_FMT), (unsigned int)g_app_state.queue_count);
         gfx_draw_text(panel_x + 24.0f, 64.0f, cnt_str, 13.0f, TH_TEXT_DIM);
     }
 
@@ -124,9 +126,9 @@ void ui_queue_render(void)
         float box_w = panel_w - 48.0f;
         gfx_draw_rect(box_x, box_y, box_w, 130.0f, TH_SURFACE_2);
         gfx_draw_rect_outline(box_x, box_y, box_w, 130.0f, TH_BORDER, 1.0f);
-        gfx_draw_text_clipped(box_x + 20.0f, box_y + 24.0f, box_w - 40.0f, "[ COLA DE REPRODUCCION VACIA ]", 15.0f, TH_TEXT);
-        gfx_draw_text_clipped(box_x + 20.0f, box_y + 54.0f, box_w - 40.0f, "No hay pistas en la cola de reproduccion.", 13.0f, TH_TEXT_DIM);
-        gfx_draw_text_clipped(box_x + 20.0f, box_y + 78.0f, box_w - 40.0f, "Agrega pistas pulsando X desde Inicio o Busqueda.", 13.0f, TH_TEXT_DIM);
+        gfx_draw_text_clipped(box_x + 20.0f, box_y + 24.0f, box_w - 40.0f, ui_tr(STR_QUEUE_EMPTY_TITLE), 15.0f, TH_TEXT);
+        gfx_draw_text_clipped(box_x + 20.0f, box_y + 54.0f, box_w - 40.0f, ui_tr(STR_QUEUE_EMPTY_SUB1), 13.0f, TH_TEXT_DIM);
+        gfx_draw_text_clipped(box_x + 20.0f, box_y + 78.0f, box_w - 40.0f, ui_tr(STR_QUEUE_EMPTY_SUB2), 13.0f, TH_TEXT_DIM);
     } else {
         if (s_queue_cursor >= (int)g_app_state.queue_count) {
             s_queue_cursor = (int)g_app_state.queue_count - 1;
@@ -185,8 +187,8 @@ void ui_queue_render(void)
             gfx_draw_text(rx + 10.0f, ry + 16.0f, num_str, 13.0f, num_color);
 
             const AppTrack *trk = &g_app_state.queue[i];
-            const char *title_str = trk->title[0] ? trk->title : "Sin titulo";
-            const char *artist_str = trk->artist[0] ? trk->artist : "Desconocido";
+            const char *title_str = trk->title[0] ? trk->title : ui_tr(STR_UNTITLED);
+            const char *artist_str = trk->artist[0] ? trk->artist : ui_tr(STR_UNKNOWN_ARTIST);
 
             float fscale = gfx_get_font_scale();
             float text_x = rx + 10.0f + (44.0f * fscale);
@@ -207,10 +209,15 @@ void ui_queue_render(void)
         }
     }
 
-    /* Hint inferior con margen seguro */
-    float hint_h = 56.0f;
-    float hint_y = (float)VIRT_H - hint_h - 16.0f;
+    /* Hint inferior con sprites DualShock 3 (1.5x = 36px) */
+    float hint_h = 58.0f;
+    float hint_y = (float)VIRT_H - hint_h - 14.0f;
     gfx_draw_rect(panel_x, hint_y, panel_w, hint_h, TH_SURFACE_2);
     gfx_draw_rect(panel_x, hint_y, panel_w, 1.0f, TH_BORDER);
-    gfx_draw_text_clipped(panel_x + 24.0f, hint_y + 20.0f, panel_w - 48.0f, "[X] REPRODUCIR   [/\\ / O] CERRAR COLA", 12.0f, TH_TEXT_DIM);
+    float qhx = panel_x + 24.0f;
+    float qhy = hint_y + (hint_h - 36.0f) * 0.5f;
+    qhx += ui_draw_glyph_hint(DS3_GLYPH_CROSS, qhx, qhy, 36.0f, ui_tr(STR_QUEUE_HINT_PLAY), 12.0f, TH_TEXT, TH_TEXT_DIM) + 28.0f;
+    ui_draw_ds3_glyph(DS3_GLYPH_TRIANGLE, qhx, qhy, 36.0f, 36.0f, TH_TEXT);
+    qhx += 40.0f;
+    ui_draw_glyph_hint(DS3_GLYPH_CIRCLE, qhx, qhy, 36.0f, ui_tr(STR_QUEUE_HINT_CLOSE), 12.0f, TH_TEXT, TH_TEXT_DIM);
 }

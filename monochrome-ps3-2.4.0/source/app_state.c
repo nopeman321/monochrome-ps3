@@ -11,6 +11,7 @@
 #include "app_state.h"
 #include "monochrome.h"
 #include "http_client.h"
+#include "ui_i18n.h"
 
 #define CONFIG_PATH "/dev_hdd0/game/MONO00024/USRDIR/config.cfg"
 
@@ -72,8 +73,10 @@ void app_state_init(void)
     g_app_state.search_error    = false;
 
     /* Configuración por defecto */
+    g_app_state.language         = LANG_ES;
     g_app_state.cover_mode       = COVER_MODE_ORIGINAL;
     g_app_state.bg_theme         = BG_THEME_FRACTURE_HUD;
+    g_app_state.visualizer_mode  = VIZ_SPECTRUM_BARS;
     g_app_state.accent_color_idx = 0; /* Blanco Puro */
     g_app_state.font_size_idx    = 1; /* Normal (1.00x) */
     g_app_state.overscan_x       = 0;
@@ -84,6 +87,25 @@ void app_state_init(void)
 }
 
 /* ── Persistencia de configuración ───────────────────────────────── */
+
+static const char *visualizer_mode_to_id(VisualizerMode m)
+{
+    switch (m) {
+        case VIZ_TOPO_MESH:        return "topo_mesh";
+        case VIZ_RADIAL_RING:      return "radial_ring";
+        case VIZ_VIB_OSCILLOSCOPE: return "oscilloscope";
+        case VIZ_SPECTRUM_BARS:
+        default:                   return "bars";
+    }
+}
+
+static VisualizerMode visualizer_mode_from_id(const char *val)
+{
+    if (strcmp(val, "topo_mesh") == 0 || strcmp(val, "1") == 0)    return VIZ_TOPO_MESH;
+    if (strcmp(val, "radial_ring") == 0 || strcmp(val, "2") == 0)  return VIZ_RADIAL_RING;
+    if (strcmp(val, "oscilloscope") == 0 || strcmp(val, "3") == 0) return VIZ_VIB_OSCILLOSCOPE;
+    return VIZ_SPECTRUM_BARS;
+}
 
 bool app_state_load_config(void)
 {
@@ -102,12 +124,17 @@ bool app_state_load_config(void)
         if (sscanf(line, "%63[^=]=%191[^\n\r]", key, val) != 2)
             continue;
 
-        if (strcmp(key, "cover_mode") == 0) {
+        if (strcmp(key, "language") == 0) {
+            int l = atoi(val);
+            g_app_state.language = (l < 0 || l >= LANG_COUNT) ? LANG_ES : (AppLanguage)l;
+        } else if (strcmp(key, "cover_mode") == 0) {
             g_app_state.cover_mode = COVER_MODE_ORIGINAL;
         } else if (strcmp(key, "bg_theme") == 0) {
             int t = atoi(val);
             g_app_state.bg_theme = (t < 0 || t >= BG_THEME_COUNT)
                 ? BG_THEME_FRACTURE_HUD : (BgThemeMode)t;
+        } else if (strcmp(key, "visualizer_mode") == 0) {
+            g_app_state.visualizer_mode = visualizer_mode_from_id(val);
         } else if (strcmp(key, "accent_color_idx") == 0) {
             int c = atoi(val);
             g_app_state.accent_color_idx = (c < 0 || c >= ACCENT_PALETTE_COUNT) ? 0 : c;
@@ -141,8 +168,10 @@ bool app_state_save_config(void)
         return false;
 
     fprintf(f, "# Monochrome PS3 - Configuracion persistente\n");
+    fprintf(f, "language=%d\n", (int)g_app_state.language);
     fprintf(f, "cover_mode=%d\n", (int)g_app_state.cover_mode);
     fprintf(f, "bg_theme=%d\n", (int)g_app_state.bg_theme);
+    fprintf(f, "visualizer_mode=%s\n", visualizer_mode_to_id(g_app_state.visualizer_mode));
     fprintf(f, "accent_color_idx=%d\n", g_app_state.accent_color_idx);
     fprintf(f, "font_size_idx=%d\n", g_app_state.font_size_idx);
     fprintf(f, "overscan_x=%d\n", g_app_state.overscan_x);
@@ -203,14 +232,14 @@ bool app_state_queue_next(AppTrack *out)
     if (!out || g_app_state.queue_count == 0)
         return false;
 
-    g_app_state.queue_index++;
-    if (g_app_state.repeat_mode == REPEAT_ONE) {
-        /* Misma pista */
-    } else if (g_app_state.queue_index >= g_app_state.queue_count) {
-        if (g_app_state.repeat_mode == REPEAT_ALL)
-            g_app_state.queue_index = 0;
-        else
-            g_app_state.queue_index = g_app_state.queue_count - 1;
+    if (g_app_state.repeat_mode != REPEAT_ONE) {
+        g_app_state.queue_index++;
+        if (g_app_state.queue_index >= g_app_state.queue_count) {
+            if (g_app_state.repeat_mode == REPEAT_ALL)
+                g_app_state.queue_index = 0;
+            else
+                g_app_state.queue_index = g_app_state.queue_count - 1;
+        }
     }
 
     if (g_app_state.queue_index >= g_app_state.queue_count)
@@ -263,28 +292,28 @@ const AppTrack *app_state_get_tab_items(TopFilterTab tab, int *out_count, const 
 {
     const AppTrack *items = g_app_state.tracks;
     int count = (int)g_app_state.track_count;
-    const char *heading = "PISTAS DISPONIBLES //";
+    const char *heading = ui_tr(STR_HEADING_TRACKS);
 
     switch (tab) {
         case TAB_ALBUMS:
             items = g_app_state.albums;
             count = (int)g_app_state.album_count;
-            heading = "ALBUMES DISPONIBLES //";
+            heading = ui_tr(STR_HEADING_ALBUMS);
             break;
         case TAB_ARTISTS:
             items = g_app_state.artists;
             count = (int)g_app_state.artist_count;
-            heading = "ARTISTAS DISPONIBLES //";
+            heading = ui_tr(STR_HEADING_ARTISTS);
             break;
         case TAB_PLAYLISTS:
             items = g_app_state.playlists;
             count = (int)g_app_state.playlist_count;
-            heading = "PLAYLISTS DISPONIBLES //";
+            heading = ui_tr(STR_HEADING_PLAYLISTS);
             break;
         case TAB_TRACKS:
             items = g_app_state.tracks;
             count = (int)g_app_state.track_count;
-            heading = "PISTAS DISPONIBLES //";
+            heading = ui_tr(STR_HEADING_TRACKS);
             break;
         case TAB_ALL:
         default:
@@ -295,7 +324,7 @@ const AppTrack *app_state_get_tab_items(TopFilterTab tab, int *out_count, const 
                 items = g_app_state.albums;
                 count = (int)g_app_state.album_count;
             }
-            heading = "PISTAS DISPONIBLES //";
+            heading = ui_tr(STR_HEADING_TRACKS);
             break;
     }
 

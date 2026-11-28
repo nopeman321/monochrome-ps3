@@ -24,6 +24,16 @@
 
 #define MAX_SEARCH_RESULTS 20
 #define VIS_BANDS          16
+#define VIS_PCM_SAMPLES    128
+
+/* ── Visualizer modes ────────────────────────────────────────────── */
+typedef enum {
+    VIZ_SPECTRUM_BARS    = 0,
+    VIZ_TOPO_MESH        = 1,
+    VIZ_RADIAL_RING      = 2,
+    VIZ_VIB_OSCILLOSCOPE = 3,
+    VIZ_MODE_COUNT       = 4
+} VisualizerMode;
 
 /* ── Cover art render modes ──────────────────────────────────────── */
 typedef enum {
@@ -42,6 +52,14 @@ typedef enum {
 
 #define ACCENT_PALETTE_COUNT   16
 #define FONT_SIZE_PRESET_COUNT 4
+
+/* ── Interface languages ─────────────────────────────────────────── */
+typedef enum {
+    LANG_ES    = 0, /* Español */
+    LANG_EN    = 1, /* English */
+    LANG_PT    = 2, /* Português */
+    LANG_COUNT = 3
+} AppLanguage;
 
 /* ── Focus zones (input navigation) ──────────────────────────────── */
 typedef enum {

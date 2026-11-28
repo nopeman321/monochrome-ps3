@@ -8,6 +8,7 @@
 #include "gfx_engine.h"
 #include "ui_theme.h"
 #include "ui_components.h"
+#include "ui_i18n.h"
 #include "ui_shell.h"
 #include "audio_engine.h"
 #include "cover_art.h"
@@ -176,8 +177,31 @@ static void play_track_at_index(int idx) {
     if (idx < 0 || idx >= s_count) return;
     s_fallback_exhausted = false;
     s_last_played_idx = idx;
+    if (s_drilldown_tracks && s_count > 1) {
+        g_app_state.queue_count = 0;
+        for (int i = 0; i < s_count && i < MAX_SEARCH_RESULTS; i++) {
+            AppTrack at;
+            memset(&at, 0, sizeof(at));
+            strncpy(at.id, s_results[i].id, sizeof(at.id) - 1);
+            strncpy(at.title, s_results[i].title, sizeof(at.title) - 1);
+            strncpy(at.artist, s_results[i].artist, sizeof(at.artist) - 1);
+            strncpy(at.album, s_results[i].album, sizeof(at.album) - 1);
+            strncpy(at.cover_url, s_results[i].cover_url, sizeof(at.cover_url) - 1);
+            at.duration_sec = s_results[i].duration_sec;
+            at.sample_rate  = s_results[i].sample_rate;
+            at.bit_depth    = s_results[i].bit_depth;
+            at.is_hi_res    = s_results[i].is_hi_res;
+            app_state_queue_push(&at);
+        }
+        g_app_state.queue_index = (uint32_t)idx;
+    }
     TrackMetadata *t = &s_results[idx];
+    uint32_t saved_qcount = g_app_state.queue_count;
     play_track(t);
+    if (s_drilldown_tracks && s_count > 1) {
+        g_app_state.queue_count = saved_qcount;
+        g_app_state.queue_index = (uint32_t)idx;
+    }
 }
 
 static int get_active_results_count(void) {
@@ -234,7 +258,7 @@ void ui_search_update(void) {
                     memset(&g_app_state.artists[i], 0, sizeof(AppTrack));
                     strncpy(g_app_state.artists[i].id, s_artists[i].id, sizeof(g_app_state.artists[i].id)-1);
                     strncpy(g_app_state.artists[i].title, s_artists[i].name, sizeof(g_app_state.artists[i].title)-1);
-                    strncpy(g_app_state.artists[i].artist, "Artista", sizeof(g_app_state.artists[i].artist)-1);
+                    strncpy(g_app_state.artists[i].artist, ui_tr(STR_ARTIST_TAG), sizeof(g_app_state.artists[i].artist)-1);
                     strncpy(g_app_state.artists[i].album, s_artists[i].bio, sizeof(g_app_state.artists[i].album)-1);
                     strncpy(g_app_state.artists[i].cover_url, s_artists[i].avatar_url, sizeof(g_app_state.artists[i].cover_url)-1);
                 }
@@ -318,9 +342,10 @@ void ui_search_render(void) {
         s_drilldown_title[0] = '\0';
     }
 
-    gfx_draw_text(cx, cy, "BUSQUEDA //", 15.0f, TH_TEXT);
+    int hdr_w = gfx_draw_text(cx, cy, ui_tr(STR_SEARCH_HEADER), 15.0f, TH_TEXT);
     if (s_fallback_exhausted) {
-        gfx_draw_text(cx + 180, cy + 2, "[!] Pista no disponible (404) - selecciona otra", 12.0f, TH_TEXT_DIM);
+        gfx_draw_text_clipped((float)(cx + hdr_w + 24), (float)(cy + 2),
+                              (float)(content_w - hdr_w - 24), ui_tr(STR_SEARCH_404_HINT), 12.0f, TH_TEXT_DIM);
     }
     cy += 24;
 
@@ -333,10 +358,10 @@ void ui_search_render(void) {
     if (s_query[0]) {
         snprintf(qbuf, sizeof(qbuf), "> %s_", s_query);
     } else {
-        snprintf(qbuf, sizeof(qbuf), "> Escribe un termino y presiona [START] para buscar...");
+        snprintf(qbuf, sizeof(qbuf), "%s", ui_tr(STR_SEARCH_PLACEHOLDER));
     }
     uint32_t qcolor = s_query[0] ? TH_TEXT : TH_TEXT_DIM;
-    gfx_draw_text(cx + 16, cy + 10, qbuf, 14.0f, qcolor);
+    gfx_draw_text_clipped(cx + 16, cy + 10, (float)(content_w - 32), qbuf, 14.0f, qcolor);
     cy += bar_h + 8;
 
     /* ── Teclado QWERTY Permanente (no se oculta jamás) ── */
@@ -365,12 +390,24 @@ void ui_search_render(void) {
         }
     }
 
-    /* Fila de comandos con asignaciones oficiales de mandos (12px por carácter en bitmap font) */
+    /* Fila de comandos con sprites DualShock 3 */
     int by = kb_y + 4 * (key_h + 4) + 4;
-    const char *btns[4] = { "[/\\] ESPACIO", "[[]] BORRAR", "[SELECT] LIMPIAR", "[START] BUSCAR" };
+    const char *btns[4] = {
+        ui_tr(STR_SEARCH_BTN_SPACE),
+        ui_tr(STR_SEARCH_BTN_DEL),
+        ui_tr(STR_SEARCH_BTN_CLEAR),
+        ui_tr(STR_SEARCH_BTN_SEARCH)
+    };
+    const Ds3GlyphId btn_glyphs[4] = {
+        DS3_GLYPH_TRIANGLE,
+        DS3_GLYPH_SQUARE,
+        DS3_GLYPH_SELECT,
+        DS3_GLYPH_START
+    };
     int btn_gap = 12;
-    int bw = (kb_total_w - 3 * btn_gap) / 4; /* 229 px por botón: sobra margen para "[SELECT] LIMPIAR" (192 px) */
-    int bh = 34;
+    int bw = (kb_total_w - 3 * btn_gap) / 4;
+    int bh = 38;
+    float fscale = gfx_get_font_scale();
     for (int i = 0; i < 4; i++) {
         int bx = kb_x + i * (bw + btn_gap);
         bool focused = (!s_focus_in_results && kb_row == 4 && kb_col == i);
@@ -378,19 +415,40 @@ void ui_search_render(void) {
         uint32_t fg = focused ? TH_ACTIVE_TEXT : TH_TEXT;
         gfx_draw_rect(bx, by, bw, bh, bg);
         gfx_draw_rect_outline(bx, by, bw, bh, focused ? TH_BORDER_LT : TH_BORDER, 1.0f);
-        int btn_text_w = (int)strlen(btns[i]) * 12;
-        gfx_draw_text(bx + (bw - btn_text_w) / 2, by + (bh - 12) / 2, btns[i], 12.0f, fg);
+        float btn_text_w = (float)ui_utf8_char_count(btns[i]) * 12.0f * fscale;
+        float glyph_sz = 32.0f;
+        float total_w = glyph_sz + 6.0f + btn_text_w;
+        float gx = (float)bx + ((float)bw - total_w) * 0.5f;
+        if (gx < (float)bx + 6.0f) gx = (float)bx + 6.0f;
+        ui_draw_glyph_hint(btn_glyphs[i], gx, (float)by + ((float)bh - glyph_sz) * 0.5f,
+                           glyph_sz, btns[i], 12.0f, fg, fg);
     }
 
-    /* Barra de ayuda / leyenda (sin opción de ocultar teclado) */
-    int leg_y = by + bh + 8;
-    const char *legend = "[D-PAD] MOVER  [X] ESCRIBIR  [START] BUSCAR  [[]] BORRAR  [/\\] ESPACIO  [SELECT] LIMPIAR  [O] MENU";
-    int leg_w = (int)strlen(legend) * 12;
-    int leg_x = (leg_w < content_w) ? (cx + (content_w - leg_w) / 2) : cx;
-    gfx_draw_text_clipped(leg_x, leg_y, (float)content_w, legend, 12.0f, TH_TEXT_DIM);
+    /* Barra de ayuda / leyenda con sprites centrada en content_w */
+    int leg_y = by + bh + 6;
+    float leg_gsz = (fscale > 1.1f) ? 26.0f : 30.0f;
+    float leg_gap = 12.0f;
+    float leg_char_w = 11.0f * fscale;
+    float est_leg_w =
+        (float)ui_utf8_char_count(ui_tr(STR_SEARCH_LEG_MOVE)) * leg_char_w + leg_gap +
+        (leg_gsz + 6.0f + (float)ui_utf8_char_count(ui_tr(STR_SEARCH_LEG_TYPE)) * leg_char_w) + leg_gap +
+        (leg_gsz + 6.0f + (float)ui_utf8_char_count(ui_tr(STR_SEARCH_LEG_SEARCH)) * leg_char_w) + leg_gap +
+        (leg_gsz + 6.0f + (float)ui_utf8_char_count(ui_tr(STR_SEARCH_LEG_DEL)) * leg_char_w) + leg_gap +
+        (leg_gsz + 6.0f + (float)ui_utf8_char_count(ui_tr(STR_SEARCH_LEG_SPACE)) * leg_char_w) + leg_gap +
+        (leg_gsz + 6.0f + (float)ui_utf8_char_count(ui_tr(STR_SEARCH_LEG_CLEAR)) * leg_char_w) + leg_gap +
+        (leg_gsz + 6.0f + (float)ui_utf8_char_count(ui_tr(STR_SEARCH_LEG_MENU)) * leg_char_w);
+    float lx = (est_leg_w < (float)content_w) ? ((float)cx + ((float)content_w - est_leg_w) * 0.5f) : (float)cx;
+    float leg_ty = (float)leg_y + (leg_gsz - leg_char_w) * 0.5f;
+    lx += (float)gfx_draw_text(lx, leg_ty, ui_tr(STR_SEARCH_LEG_MOVE), 11.0f, TH_TEXT_DIM) + leg_gap;
+    lx += ui_draw_glyph_hint(DS3_GLYPH_CROSS, lx, (float)leg_y, leg_gsz, ui_tr(STR_SEARCH_LEG_TYPE), 11.0f, TH_TEXT, TH_TEXT_DIM) + leg_gap;
+    lx += ui_draw_glyph_hint(DS3_GLYPH_START, lx, (float)leg_y, leg_gsz, ui_tr(STR_SEARCH_LEG_SEARCH), 11.0f, TH_TEXT, TH_TEXT_DIM) + leg_gap;
+    lx += ui_draw_glyph_hint(DS3_GLYPH_SQUARE, lx, (float)leg_y, leg_gsz, ui_tr(STR_SEARCH_LEG_DEL), 11.0f, TH_TEXT, TH_TEXT_DIM) + leg_gap;
+    lx += ui_draw_glyph_hint(DS3_GLYPH_TRIANGLE, lx, (float)leg_y, leg_gsz, ui_tr(STR_SEARCH_LEG_SPACE), 11.0f, TH_TEXT, TH_TEXT_DIM) + leg_gap;
+    lx += ui_draw_glyph_hint(DS3_GLYPH_SELECT, lx, (float)leg_y, leg_gsz, ui_tr(STR_SEARCH_LEG_CLEAR), 11.0f, TH_TEXT, TH_TEXT_DIM) + leg_gap;
+    ui_draw_glyph_hint(DS3_GLYPH_CIRCLE, lx, (float)leg_y, leg_gsz, ui_tr(STR_SEARCH_LEG_MENU), 11.0f, TH_TEXT, TH_TEXT_DIM);
 
     /* Separador horizontal */
-    int div_y = leg_y + 18;
+    int div_y = leg_y + (int)leg_gsz + 4;
     gfx_draw_rect(cx, div_y, content_w, 1, TH_BORDER);
 
     /* ── Área de Resultados (siempre visible bajo el teclado) ── */
@@ -400,29 +458,31 @@ void ui_search_render(void) {
     if (s_busy) {
         gfx_draw_rect(cx, res_y, content_w, 70, TH_SURFACE);
         gfx_draw_rect_outline(cx, res_y, content_w, 70, TH_BORDER, 1.0f);
-        gfx_draw_text(cx + 24, res_y + 26, "CONSULTANDO CATALOGO FLAC EN TIEMPO REAL...", 14.0f, TH_TEXT);
+        gfx_draw_text(cx + 24, res_y + 26, ui_tr(STR_SEARCH_BUSY), 14.0f, TH_TEXT);
         return;
     }
 
     if (s_error) {
         gfx_draw_rect(cx, res_y, content_w, 80, TH_SURFACE);
         gfx_draw_rect_outline(cx, res_y, content_w, 80, TH_BORDER, 1.0f);
-        gfx_draw_text(cx + 24, res_y + 20, "[X] ERROR DE CONEXION CON EL SERVIDOR TRACKS", 14.0f, TH_TEXT);
-        gfx_draw_text(cx + 24, res_y + 46, "Verifica tu conexion o presiona [START] para reintentar.", 12.0f, TH_TEXT_DIM);
+        gfx_draw_text(cx + 24, res_y + 20, ui_tr(STR_SEARCH_ERR_TITLE), 14.0f, TH_TEXT);
+        gfx_draw_text(cx + 24, res_y + 46, ui_tr(STR_SEARCH_ERR_SUB), 12.0f, TH_TEXT_DIM);
         return;
     }
 
     if (s_drilldown_tracks) {
         char sub[256];
-        snprintf(sub, sizeof(sub), "ALBUM: %s  (CIRCULO: VOLVER A ALBUMES)", s_drilldown_title);
-        gfx_draw_text(cx, res_y, sub, 13.0f, TH_TEXT);
-        res_y += 20;
-        res_h -= 20;
+        snprintf(sub, sizeof(sub), ui_tr(STR_SEARCH_ALBUM_HDR_FMT), s_drilldown_title);
+        ui_draw_ds3_glyph(DS3_GLYPH_CIRCLE, (float)cx, (float)res_y, 30.0f, 30.0f, TH_TEXT);
+        gfx_draw_text_clipped((float)(cx + 38), (float)res_y + (30.0f - 13.0f * fscale) * 0.5f,
+                              (float)(content_w - 44), sub, 13.0f, TH_TEXT);
+        res_y += 34;
+        res_h -= 34;
 
         if (s_count == 0) {
             gfx_draw_rect(cx, res_y, content_w, 60, TH_SURFACE);
             gfx_draw_rect_outline(cx, res_y, content_w, 60, TH_BORDER, 1.0f);
-            gfx_draw_text(cx + 24, res_y + 22, "Sin pistas en este album", 13.0f, TH_TEXT_DIM);
+            gfx_draw_text(cx + 24, res_y + 22, ui_tr(STR_SEARCH_NO_ALBUM_TRACKS), 13.0f, TH_TEXT_DIM);
         } else {
             int row_h = 46;
             int visible = res_h / row_h;
@@ -459,7 +519,7 @@ void ui_search_render(void) {
         if (s_album_count == 0) {
             gfx_draw_rect(cx, res_y, content_w, 60, TH_SURFACE);
             gfx_draw_rect_outline(cx, res_y, content_w, 60, TH_BORDER, 1.0f);
-            gfx_draw_text(cx + 24, res_y + 22, "Sin albumes para esta busqueda", 13.0f, TH_TEXT_DIM);
+            gfx_draw_text(cx + 24, res_y + 22, ui_tr(STR_SEARCH_NO_ALBUMS), 13.0f, TH_TEXT_DIM);
         } else {
             int row_h = 42;
             int visible = res_h / row_h;
@@ -490,7 +550,7 @@ void ui_search_render(void) {
         if (s_artist_count == 0) {
             gfx_draw_rect(cx, res_y, content_w, 60, TH_SURFACE);
             gfx_draw_rect_outline(cx, res_y, content_w, 60, TH_BORDER, 1.0f);
-            gfx_draw_text(cx + 24, res_y + 22, "Sin artistas para esta busqueda", 13.0f, TH_TEXT_DIM);
+            gfx_draw_text(cx + 24, res_y + 22, ui_tr(STR_SEARCH_NO_ARTISTS), 13.0f, TH_TEXT_DIM);
         } else {
             int row_h = 42;
             int visible = res_h / row_h;
@@ -519,7 +579,7 @@ void ui_search_render(void) {
         if (s_playlist_count == 0) {
             gfx_draw_rect(cx, res_y, content_w, 60, TH_SURFACE);
             gfx_draw_rect_outline(cx, res_y, content_w, 60, TH_BORDER, 1.0f);
-            gfx_draw_text(cx + 24, res_y + 22, "Sin playlists para esta busqueda", 13.0f, TH_TEXT_DIM);
+            gfx_draw_text(cx + 24, res_y + 22, ui_tr(STR_SEARCH_NO_PLAYLISTS), 13.0f, TH_TEXT_DIM);
         } else {
             int row_h = 42;
             int visible = res_h / row_h;
@@ -542,7 +602,7 @@ void ui_search_render(void) {
                     gfx_draw_rect(cx, res_y + i*row_h + row_h - 2, content_w, 1, TH_BORDER);
                 }
                 char line[256];
-                snprintf(line, sizeof(line), "%s (%u tracks)", p->title, p->track_count);
+                snprintf(line, sizeof(line), ui_tr(STR_SEARCH_PLAYLIST_TRACKS_FMT), p->title, p->track_count);
                 gfx_draw_text_clipped(cx + 16, res_y + i*row_h + 11, (float)(content_w - 32), line, 13.0f, is_foc ? TH_TEXT : TH_TEXT_DIM);
             }
         }
@@ -553,12 +613,12 @@ void ui_search_render(void) {
             gfx_draw_rect_outline(cx, res_y, content_w, 70, TH_BORDER, 1.0f);
             char no_res[256];
             if (s_query[0]) {
-                snprintf(no_res, sizeof(no_res), "[!] NO SE ENCONTRARON PISTAS PARA \"%s\"", s_query);
+                snprintf(no_res, sizeof(no_res), ui_tr(STR_SEARCH_NO_RESULTS_FMT), s_query);
             } else {
-                snprintf(no_res, sizeof(no_res), "Escribe un termino y presiona [START] para buscar musica.");
+                snprintf(no_res, sizeof(no_res), "%s", ui_tr(STR_SEARCH_PROMPT_START));
             }
             gfx_draw_text_clipped(cx + 24, res_y + 18, (float)(content_w - 48), no_res, 14.0f, TH_TEXT);
-            gfx_draw_text(cx + 24, res_y + 42, "Explora millones de canciones en calidad lossless FLAC.", 12.0f, TH_TEXT_DIM);
+            gfx_draw_text(cx + 24, res_y + 42, ui_tr(STR_SEARCH_SUB_EXPLORE), 12.0f, TH_TEXT_DIM);
         } else {
             int row_h = 46;
             int visible = res_h / row_h;
@@ -637,12 +697,14 @@ void ui_search_handle_input(InputAction act) {
                 if (kb_row > 0) kb_row--;
                 else kb_row = 4;
                 if (kb_row < 4 && kb_col >= rowlens[kb_row]) kb_col = rowlens[kb_row] - 1;
+                if (kb_row == 4 && kb_col >= 4) kb_col = 3;
                 break;
 
             case ACT_DOWN:
                 if (kb_row < 4) {
                     kb_row++;
                     if (kb_row < 4 && kb_col >= rowlens[kb_row]) kb_col = rowlens[kb_row] - 1;
+                    if (kb_row == 4 && kb_col >= 4) kb_col = 3;
                 } else {
                     /* Desde los botones, bajar el foco a los resultados si hay elementos */
                     if (active_count > 0) {

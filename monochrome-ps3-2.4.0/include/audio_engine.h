@@ -20,6 +20,7 @@ float audio_engine_get_progress(void);
 void  audio_engine_seek(float progress_0_to_1);
 
 void audio_engine_get_vis(float *bands, int num_bands);
+void audio_engine_get_pcm(float *samples, int num_samples);
 uint32_t audio_engine_get_underruns(void);
 
 const char *audio_engine_get_status_message(void);

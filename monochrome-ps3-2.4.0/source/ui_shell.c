@@ -14,6 +14,8 @@
 #include "gfx_engine.h"
 #include "app_state.h"
 #include "ui_search.h"
+#include "ui_components.h"
+#include "ui_i18n.h"
 #include "platform.h"
 
 /* ── Estado del shell ────────────────────────────────────────────── */
@@ -30,14 +32,14 @@ static bool  s_tab_pill_init = false;
 static float s_rail_active_y = 0.0f;
 static bool  s_rail_active_init = false;
 
-/* Nombres de items del rail */
-static const char *s_nav_item_names[NAV_ITEM_COUNT] = {
-    "SEARCH", "HOME", "LIBRARY", "PLAYLISTS", "INSTANCES", "SETTINGS"
+static const UiStringId s_nav_item_ids[NAV_ITEM_COUNT] = {
+    STR_NAV_SEARCH, STR_NAV_HOME, STR_NAV_LIBRARY,
+    STR_NAV_PLAYLISTS, STR_NAV_INSTANCES, STR_NAV_SETTINGS
 };
 
-/* Nombres de pestanas superiores */
-static const char *s_top_tab_names[TOP_TAB_COUNT] = {
-    "ALL", "ALBUMS", "ARTISTS", "PLAYLISTS", "TRACKS"
+static const UiStringId s_top_tab_ids[TOP_TAB_COUNT] = {
+    STR_TAB_ALL, STR_TAB_ALBUMS, STR_TAB_ARTISTS,
+    STR_TAB_PLAYLISTS, STR_TAB_TRACKS
 };
 
 /* ── Helper: mapear MainSection -> indice del rail ───────────────── */
@@ -106,17 +108,19 @@ static void render_top_bar(int sw, int sh)
     int scaled_text_h = (int)(14.0f * fscale);
     int label_ty = tab_y + (tab_h - scaled_text_h) / 2;
 
-    /* Indicador L1 a la izquierda */
-    gfx_draw_text(x, label_ty, "L1", 14.0f, TH_TEXT_DIM);
-    x += (int)(44.0f * fscale);
+    /* Indicador L1 a la izquierda (1.5x ajustado a TOP_BAR_H=68) */
+    ui_draw_ds3_glyph(DS3_GLYPH_L1, (float)x, 10.0f, 48.0f, 48.0f, TH_TEXT_DIM);
+    x += 58;
 
     /* Calcular posiciones de pestanas superiores */
     int active_tab_idx = top_tab_to_idx(g_app_state.active_top_tab);
     int tab_x[TOP_TAB_COUNT];
     int tab_w[TOP_TAB_COUNT];
     int text_w_arr[TOP_TAB_COUNT];
+    const char *tab_labels[TOP_TAB_COUNT];
     for (int t = 0; t < TOP_TAB_COUNT; t++) {
-        text_w_arr[t] = (int)((float)strlen(s_top_tab_names[t]) * 14.0f * fscale);
+        tab_labels[t] = ui_tr(s_top_tab_ids[t]);
+        text_w_arr[t] = (int)((float)ui_utf8_char_count(tab_labels[t]) * 14.0f * fscale);
         tab_w[t] = text_w_arr[t] + 28;
         tab_x[t] = x;
         x += tab_w[t] + 12;
@@ -147,11 +151,11 @@ static void render_top_bar(int sw, int sh)
     for (int t = 0; t < TOP_TAB_COUNT; t++) {
         bool is_active = (t == active_tab_idx);
         int tx = tab_x[t] + (tab_w[t] - text_w_arr[t]) / 2;
-        gfx_draw_text(tx, label_ty, s_top_tab_names[t], 14.0f, is_active ? TH_ACTIVE_TEXT : TH_TEXT_DIM);
+        gfx_draw_text(tx, label_ty, tab_labels[t], 14.0f, is_active ? TH_ACTIVE_TEXT : TH_TEXT_DIM);
     }
 
-    /* Indicador R1 a la derecha de las pestanas */
-    gfx_draw_text(x + 4, label_ty, "R1", 14.0f, TH_TEXT_DIM);
+    /* Indicador R1 a la derecha de las pestanas (1.5x ajustado a TOP_BAR_H=68) */
+    ui_draw_ds3_glyph(DS3_GLYPH_R1, (float)(x + 4), 10.0f, 48.0f, 48.0f, TH_TEXT_DIM);
 
     /* Badge derecho: "PLAYSTATION 3 // MONOCHROME" */
     const char *badge_right = "PLAYSTATION 3  //  MONOCHROME";
@@ -217,11 +221,12 @@ static void render_left_rail(int sw, int sh)
         int iy = item_y0 + i * item_step;
         bool is_active = (i == active_nav_idx);
         uint32_t col = is_active ? TH_ACTIVE_TEXT : (is_focused ? TH_TEXT : TH_TEXT_DIM);
+        const char *nav_lbl = ui_tr(s_nav_item_ids[i]);
 
         if (show_labels) {
-            gfx_draw_text_clipped(24, iy + 14, (float)(rw - 36), s_nav_item_names[i], 16.0f, col);
+            gfx_draw_text_clipped(24, iy + 14, (float)(rw - 36), nav_lbl, 16.0f, col);
         } else {
-            char icon[2] = { s_nav_item_names[i][0], '\0' };
+            char icon[2] = { nav_lbl[0], '\0' };
             gfx_draw_text(34, iy + 14, icon, 16.0f, col);
         }
     }
@@ -230,7 +235,7 @@ static void render_left_rail(int sw, int sh)
     if (!show_labels) {
         gfx_draw_text(34, VIRT_H - BOTTOM_DOCK_H - 40, "<", 16.0f, TH_TEXT_DIM);
     } else {
-        gfx_draw_text_clipped(24, VIRT_H - BOTTOM_DOCK_H - 40, (float)(rw - 32), "D-PAD > ABRIR", 12.0f, TH_TEXT_DIM);
+        gfx_draw_text_clipped(24, VIRT_H - BOTTOM_DOCK_H - 40, (float)(rw - 32), ui_tr(STR_RAIL_CLOSE_HINT), 12.0f, TH_TEXT_DIM);
     }
 }
 
@@ -245,9 +250,9 @@ void shell_get_main_area(int *x0, int *y0, int *x1, int *y1)
 }
 
 /* ── Coordinador de zonas ────────────────────────────────────────── */
-void shell_handle_input(InputAction act)
+bool shell_handle_input(InputAction act)
 {
-    if (act == ACT_NONE) return;
+    if (act == ACT_NONE) return false;
 
     /* L1/R1: rotar pestanas superiores desde cualquier pantalla (excepto OSK) */
     if (act == ACT_L1) {
@@ -260,7 +265,7 @@ void shell_handle_input(InputAction act)
             case TOP_TAB_PLAYLISTS:app_state_set_top_tab(TAB_PLAYLISTS); break;
             case TOP_TAB_TRACKS:   app_state_set_top_tab(TAB_TRACKS); break;
         }
-        return;
+        return true;
     }
     if (act == ACT_R1) {
         int idx = top_tab_to_idx(g_app_state.active_top_tab);
@@ -272,7 +277,7 @@ void shell_handle_input(InputAction act)
             case TOP_TAB_PLAYLISTS:app_state_set_top_tab(TAB_PLAYLISTS); break;
             case TOP_TAB_TRACKS:   app_state_set_top_tab(TAB_TRACKS); break;
         }
-        return;
+        return true;
     }
 
     /* D-Pad Left desde borde izquierdo -> foco al Left Rail (excepto teclado de busqueda o ajustes) */
@@ -281,7 +286,7 @@ void shell_handle_input(InputAction act)
         !(g_app_state.active_section == SEC_SETTINGS)) {
         app_state_set_focus_zone(ZONE_LEFT_RAIL);
         g_app_state.left_rail_expanded = true;
-        return;
+        return true;
     }
 
     /* Circulo desde Main Content -> volver al Left Rail */
@@ -289,7 +294,7 @@ void shell_handle_input(InputAction act)
         !(g_app_state.active_section == SEC_SEARCH && ui_search_is_keyboard_open())) {
         app_state_set_focus_zone(ZONE_LEFT_RAIL);
         g_app_state.left_rail_expanded = true;
-        return;
+        return true;
     }
 
     /* D-Pad Up/Down en el rail -> cambiar seccion activa */
@@ -308,28 +313,18 @@ void shell_handle_input(InputAction act)
             case NAV_ITEM_SETTINGS:  new_sec = SEC_SETTINGS; break;
         }
         app_state_set_section(new_sec);
-        return;
+        return true;
     }
 
-    /* D-Pad Right o X en el rail -> volver a Main Content */
+    /* D-Pad Right o X o O en el rail -> volver a Main Content */
     if ((act == ACT_RIGHT || act == ACT_CROSS || act == ACT_CIRCLE) &&
         g_app_state.focus_zone == ZONE_LEFT_RAIL) {
         app_state_set_focus_zone(ZONE_MAIN_CONTENT);
         g_app_state.left_rail_expanded = false;
-        return;
+        return true;
     }
 
-    /* Triangulo: toggle right drawer */
-    if (act == ACT_TRIANGLE) {
-        g_app_state.right_drawer_open = !g_app_state.right_drawer_open;
-        return;
-    }
-
-    /* Cuadrado: toggle visualizer fullscreen */
-    if (act == ACT_SQUARE) {
-        g_app_state.visualizer_fullscreen = !g_app_state.visualizer_fullscreen;
-        return;
-    }
+    return false;
 }
 
 /* ── Render completo del shell (fondo + top bar + left rail) ─────── */

@@ -60,8 +60,10 @@ typedef struct {
     bool             search_error;
 
     /* Persistent configuration */
+    AppLanguage      language;
     CoverArtMode     cover_mode;
     BgThemeMode      bg_theme;
+    VisualizerMode   visualizer_mode;
     int              accent_color_idx;
     int              font_size_idx;
     int              overscan_x;

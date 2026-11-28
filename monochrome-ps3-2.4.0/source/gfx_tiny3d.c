@@ -1055,6 +1055,32 @@ static void draw_line_sw(uint32_t *dst_buf, int dst_w, int dst_h,
     }
 }
 
+void gfx_draw_line(float x0, float y0, float x1, float y1, uint32_t rgba)
+{
+    if (!s_shadow_fb) return;
+    draw_line_sw(s_shadow_fb, (int)s_screen_w, (int)s_screen_h,
+                 (int)vx(x0), (int)vy(y0), (int)vx(x1), (int)vy(y1), rgba);
+}
+
+void gfx_draw_circle(float cx, float cy, float r, uint32_t rgba)
+{
+    if (!s_shadow_fb || r <= 0.5f) return;
+    const int segs = 48;
+    const float step = 6.2831853f / (float)segs;
+    float prev_x = cx + r;
+    float prev_y = cy;
+    for (int i = 1; i <= segs; i++) {
+        float a = (float)i * step;
+        float nx = cx + cosf(a) * r;
+        float ny = cy + sinf(a) * r;
+        draw_line_sw(s_shadow_fb, (int)s_screen_w, (int)s_screen_h,
+                     (int)vx(prev_x), (int)vy(prev_y),
+                     (int)vx(nx), (int)vy(ny), rgba);
+        prev_x = nx;
+        prev_y = ny;
+    }
+}
+
 void gfx_draw_wireframe_mesh(float cx, float cy, float scale,
                              const float *vis_bands, int num_bands,
                              float phase, uint32_t rgba)

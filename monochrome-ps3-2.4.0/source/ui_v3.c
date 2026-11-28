@@ -31,6 +31,7 @@
 #include "ui_library.h"
 #include "ui_queue.h"
 #include "ui_visualizer.h"
+#include "ui_i18n.h"
 
 /* ── Estado de UI v3 ─────────────────────────────────────────────── */
 static bool s_exit_requested = false;
@@ -57,21 +58,27 @@ void ui_render_splash(void)
 {
     int sw = VIRT_W;
     uint64_t t_start = platform_get_time_usec();
-    const char *footer = APP_DISPLAY_VERSION "  //  Pulsa cualquier boton para iniciar...";
+    char footer[192];
+    snprintf(footer, sizeof(footer), "%s  //  %s", APP_DISPLAY_VERSION, ui_tr(STR_SPLASH_PROMPT));
     float fscale = gfx_get_font_scale();
-    float footer_x = ((float)sw - (float)strlen(footer) * 12.0f * fscale) * 0.5f;
+    float footer_x = ((float)sw - (float)ui_utf8_char_count(footer) * 12.0f * fscale) * 0.5f;
 
-    while ((platform_get_time_usec() - t_start) < 2200000ULL) {
+    while (1) {
         sysUtilCheckCallback();
         if (platform_should_exit()) {
             s_exit_requested = true;
             break;
         }
 
-        float t_norm = fminf(1.0f, (float)(platform_get_time_usec() - t_start) / 1200000.0f);
+        uint64_t elapsed = platform_get_time_usec() - t_start;
+        float t_norm = fminf(1.0f, (float)elapsed / 1200000.0f);
         float inv_t = 1.0f - t_norm;
         float fade = 1.0f - inv_t * inv_t * inv_t;
         uint8_t a = (uint8_t)(fade * 255.0f);
+        float prompt_pulse = (elapsed > 1200000ULL)
+            ? (0.55f + 0.45f * sinf((float)(elapsed - 1200000ULL) / 400000.0f))
+            : fade;
+        uint8_t prompt_a = (uint8_t)(prompt_pulse * 255.0f);
 
         gfx_set_background_dim(fade);
         platform_prepare_frame();
@@ -87,7 +94,7 @@ void ui_render_splash(void)
         gfx_draw_text(((float)sw - 20.0f * 14.0f * fscale) * 0.5f, 514.0f,
                       "PS3 // LOSSLESS FLAC", 14.0f, th_color(0x9A, 0x9A, 0x9A, a));
         gfx_draw_text(footer_x, 940.0f,
-                      footer, 12.0f, th_color(0x88, 0x88, 0x88, a));
+                      footer, 12.0f, th_color(0xC0, 0xC0, 0xC0, prompt_a));
 
         platform_flip();
 
@@ -103,6 +110,17 @@ void ui_render_splash(void)
 AppState ui_handle_input(AppState current, InputAction act)
 {
     if (act == ACT_NONE) return current;
+
+    /* Global L2/R2 scrubbing across all screens (guarded against OSK) */
+    if ((act == ACT_L2 || act == ACT_R2) && g_app_state.has_current_track &&
+        !(g_app_state.active_section == SEC_SEARCH && ui_search_is_keyboard_open())) {
+        float p = audio_engine_get_progress();
+        p += (act == ACT_R2) ? 0.03f : -0.03f;
+        if (p < 0.0f) p = 0.0f;
+        if (p > 1.0f) p = 1.0f;
+        audio_engine_seek(p);
+        return current;
+    }
 
     /* Si visualizador fullscreen activo, delegar todo a ui_visualizer */
     if (g_app_state.visualizer_fullscreen) {
@@ -147,8 +165,10 @@ AppState ui_handle_input(AppState current, InputAction act)
         return current;
     }
 
-    /* Delegar navegacion por zonas al shell */
-    shell_handle_input(act);
+    /* Delegar navegacion por zonas al shell; si la consumió, no reenviar al contenido en el mismo frame */
+    if (shell_handle_input(act)) {
+        return current;
+    }
 
     /* Delegar input a las vistas de contenido solo con foco en MAIN_CONTENT */
     if (g_app_state.focus_zone == ZONE_MAIN_CONTENT) {
@@ -193,7 +213,7 @@ static void render_main_content(int sw, int sh, long frame)
             ui_settings_render();
             break;
         default:
-            gfx_draw_text(cx, cy, "Pantalla no disponible", 12.0f, TH_TEXT_DIM);
+            gfx_draw_text(cx, cy, ui_tr(STR_SCREEN_UNAVAILABLE), 12.0f, TH_TEXT_DIM);
             break;
     }
 }
@@ -218,9 +238,11 @@ void ui_render(AppState state, long frame)
 
         /* Overlay de salida */
         if (s_exit_requested) {
+            const char *exit_msg = ui_tr(STR_EXITING_XMB);
+            float ew = (float)ui_utf8_char_count(exit_msg) * 16.0f * gfx_get_font_scale();
             gfx_draw_rect(0, sh / 2 - 60, sw, 120, TH_ACTIVE_BG);
             gfx_draw_rect_outline(0, sh / 2 - 60, sw, 120, TH_BORDER_LT, 3);
-            gfx_draw_text(sw / 2 - 120, sh / 2 - 20, "SALIENDO AL XMB...", 16.0f, TH_ACTIVE_TEXT);
+            gfx_draw_text(((float)sw - ew) * 0.5f, (float)(sh / 2 - 20), exit_msg, 16.0f, TH_ACTIVE_TEXT);
         }
         return;
     }
@@ -242,9 +264,11 @@ void ui_render(AppState state, long frame)
 
     /* Overlay de salida */
     if (s_exit_requested) {
+        const char *exit_msg = ui_tr(STR_EXITING_XMB);
+        float ew = (float)ui_utf8_char_count(exit_msg) * 16.0f * gfx_get_font_scale();
         gfx_draw_rect(0, sh / 2 - 60, sw, 120, TH_ACTIVE_BG);
         gfx_draw_rect_outline(0, sh / 2 - 60, sw, 120, TH_BORDER_LT, 3);
-        gfx_draw_text(sw / 2 - 120, sh / 2 - 20, "SALIENDO AL XMB...", 16.0f, TH_ACTIVE_TEXT);
+        gfx_draw_text(((float)sw - ew) * 0.5f, (float)(sh / 2 - 20), exit_msg, 16.0f, TH_ACTIVE_TEXT);
     }
 }
 

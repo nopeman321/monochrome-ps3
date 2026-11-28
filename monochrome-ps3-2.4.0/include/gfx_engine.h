@@ -25,6 +25,8 @@ void gfx_end_frame(void);      /* tiny3d_Flip() */
 void gfx_draw_rect(float x, float y, float w, float h, uint32_t rgba);
 void gfx_draw_rect_outline(float x, float y, float w, float h,
                            uint32_t rgba, float thickness);
+void gfx_draw_line(float x0, float y0, float x1, float y1, uint32_t rgba);
+void gfx_draw_circle(float cx, float cy, float r, uint32_t rgba);
 
 /* ── Texturas y sprites ────────────────────────────────────────── */
 int  gfx_load_texture_png(const char *path, GfxTexture *out);

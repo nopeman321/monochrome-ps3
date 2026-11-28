@@ -33,6 +33,7 @@
 
 #define DR_FLAC_IMPLEMENTATION
 #include "dr_flac.h"
+#include "ui_i18n.h"
 
 #include "audio_engine.h"
 #include "http_client.h"
@@ -132,6 +133,13 @@ static volatile uint32_t s_ring_underruns = 0;
 static u32 s_write_block = 0;
 
 static float s_vis_bands[VIS_BANDS];
+static float s_vis_pcm[2][VIS_PCM_SAMPLES];
+static volatile int s_vis_pcm_write_buf = 0;
+
+/* Debounced thread-safe seek state */
+static volatile bool     s_seek_pending = false;
+static volatile float    s_seek_target_progress = 0.0f;
+static volatile uint64_t s_seek_last_req_ms = 0;
 
 /* Live status message for UI (protected by s_stream_mutex) */
 static char s_status_message[128] = "Listo";
@@ -451,6 +459,18 @@ static void audio_hw_thread_func(void *arg)
             s_vis_bands[b] = (s_vis_bands[b] * 0.60f) + (avg * 0.40f);
             if (s_vis_bands[b] > 1.0f) s_vis_bands[b] = 1.0f;
         }
+
+        /* Double-buffered mono PCM snapshot for procedural oscilloscope/visualizers */
+        int wb = s_vis_pcm_write_buf ^ 1;
+        int stride = AUDIO_BLOCK_SAMPLES / VIS_PCM_SAMPLES;
+        if (stride < 1) stride = 1;
+        for (int s = 0; s < VIS_PCM_SAMPLES; s++) {
+            int idx = (s * stride) % AUDIO_BLOCK_SAMPLES;
+            float mono = 0.5f * (dest[idx * 2 + 0] + dest[idx * 2 + 1]);
+            s_vis_pcm[wb][s] = mono;
+        }
+        __asm__ volatile("lwsync" ::: "memory");
+        s_vis_pcm_write_buf = wb;
     }
 
     sysThreadExit(0);
@@ -744,7 +764,7 @@ static void stream_download_worker_func(void *arg)
             s_has_error = true;
             s_is_playing = false;
             s_stream_ctx.abort = true;
-            snprintf(s_status_message, sizeof(s_status_message), "ID de pista invalido");
+            snprintf(s_status_message, sizeof(s_status_message), "%s", ui_tr(STR_AUDIO_INVALID_ID));
             if (s_stream_cond_inited) sysCondBroadcast(s_stream_cond);
             if (s_stream_mutex_inited) sysMutexUnlock(s_stream_mutex);
             continue;
@@ -809,19 +829,19 @@ static void stream_download_worker_func(void *arg)
                 net_hal_log("AUDIO", "[STREAM ERROR] No se pudo conectar a la API para la pista %s (ret: %d)", s_stream_ctx.track_id, sock);
                 if (s_stream_mutex_inited) sysMutexLock(s_stream_mutex, 0);
                 if (sock == -404) {
-                    snprintf(s_status_message, sizeof(s_status_message), "Pista no disponible (404)");
+                    snprintf(s_status_message, sizeof(s_status_message), "%s", ui_tr(STR_AUDIO_ERR_404));
                     s_last_error_code = 404;
                 } else if (sock == -403) {
-                    snprintf(s_status_message, sizeof(s_status_message), "Acceso restringido (403)");
+                    snprintf(s_status_message, sizeof(s_status_message), "%s", ui_tr(STR_AUDIO_ERR_403));
                     s_last_error_code = 403;
                 } else if (sock == -410) {
-                    snprintf(s_status_message, sizeof(s_status_message), "Pista retirada (410)");
+                    snprintf(s_status_message, sizeof(s_status_message), "%s", ui_tr(STR_AUDIO_ERR_410));
                     s_last_error_code = 410;
                 } else if (!net_hal_is_connected()) {
-                    snprintf(s_status_message, sizeof(s_status_message), "Sin conexion de red");
+                    snprintf(s_status_message, sizeof(s_status_message), "%s", ui_tr(STR_AUDIO_NO_NET));
                     s_last_error_code = 0;
                 } else {
-                    snprintf(s_status_message, sizeof(s_status_message), "Error de conexion");
+                    snprintf(s_status_message, sizeof(s_status_message), "%s", ui_tr(STR_AUDIO_CONN_ERR));
                     s_last_error_code = 500;
                 }
                 s_has_error = true;
@@ -880,7 +900,7 @@ static void stream_download_worker_func(void *arg)
                         net_hal_log("AUDIO", "[STREAM ERROR] Agotados %d reintentos de reconexion Range para %s",
                                     MAX_STREAM_RESUME_RETRIES, s_stream_ctx.track_id);
                         if (s_stream_mutex_inited) sysMutexLock(s_stream_mutex, 0);
-                        snprintf(s_status_message, sizeof(s_status_message), "Conexion perdida tras reintentos");
+                        snprintf(s_status_message, sizeof(s_status_message), "%s", ui_tr(STR_AUDIO_CONN_LOST));
                         s_last_error_code = 503;
                         s_has_error = true;
                         s_is_playing = false;
@@ -905,7 +925,7 @@ static void stream_download_worker_func(void *arg)
                         }
                         if (sock < 0) {
                             if (s_stream_mutex_inited) sysMutexLock(s_stream_mutex, 0);
-                            snprintf(s_status_message, sizeof(s_status_message), "Servidor no soporta reanudacion");
+                            snprintf(s_status_message, sizeof(s_status_message), "%s", ui_tr(STR_AUDIO_NO_RESUME));
                             s_last_error_code = 200;
                             s_has_error = true;
                             s_is_playing = false;
@@ -916,7 +936,7 @@ static void stream_download_worker_func(void *arg)
                         }
                     } else if (sock == -404 || sock == -403 || sock == -410 || sock == -400) {
                         if (s_stream_mutex_inited) sysMutexLock(s_stream_mutex, 0);
-                        snprintf(s_status_message, sizeof(s_status_message), "Error HTTP %d al reanudar", -sock);
+                        snprintf(s_status_message, sizeof(s_status_message), ui_tr(STR_AUDIO_RESUME_HTTP_FMT), -sock);
                         s_last_error_code = -sock;
                         s_has_error = true;
                         s_is_playing = false;
@@ -1156,7 +1176,7 @@ static void stream_decode_worker_func(void *arg)
         if (s_stream_ctx.received < 4 || memcmp(s_stream_ctx.data, "fLaC", 4) != 0) {
             net_hal_log("AUDIO", "[DECODE ERROR] Datos recibidos invalidos (magic no es fLaC)");
             if (s_stream_mutex_inited) sysMutexLock(s_stream_mutex, 0);
-            snprintf(s_status_message, sizeof(s_status_message), "Formato FLAC invalido");
+            snprintf(s_status_message, sizeof(s_status_message), "%s", ui_tr(STR_AUDIO_INVALID_FLAC));
             s_last_error_code = 415;
             s_has_error = true;
             s_is_playing = false;
@@ -1191,7 +1211,7 @@ static void stream_decode_worker_func(void *arg)
             (srate != 44100 && srate != 48000 && srate != 96000 && srate != 192000)) {
             net_hal_log("AUDIO", "[DECODE ERROR] Formato no soportado: %u Hz, %u ch", srate, chans);
             if (s_stream_mutex_inited) sysMutexLock(s_stream_mutex, 0);
-            snprintf(s_status_message, sizeof(s_status_message), "Formato %uHz/%uch no soportado", srate, chans);
+            snprintf(s_status_message, sizeof(s_status_message), ui_tr(STR_AUDIO_UNSUP_FMT), srate, chans);
             s_last_error_code = 415;
             s_has_error = true;
             s_is_playing = false;
@@ -1207,6 +1227,29 @@ static void stream_decode_worker_func(void *arg)
         uint64_t last_stat_frames = 0;
 
         while (s_engine_running && current_seq == s_track_sequence && !s_stream_ctx.abort) {
+            if (s_seek_pending && (net_hal_time_ms() - s_seek_last_req_ms) >= 180ULL) {
+                float target_p = s_seek_target_progress;
+                s_seek_pending = false;
+                if (s_total_pcm_frames > 0) {
+                    drflac_uint64 target_frame = (drflac_uint64)((double)target_p * (double)s_total_pcm_frames);
+                    if (target_frame >= s_total_pcm_frames) {
+                        target_frame = (s_total_pcm_frames > 1) ? (s_total_pcm_frames - 1) : 0;
+                    }
+                    s_ring_primed = false;
+                    s_ring_read_pos = s_ring_write_pos;
+                    if (drflac_seek_to_pcm_frame(pFlac, target_frame)) {
+                        s_current_pcm_frame = target_frame;
+                        s_played_pcm_frames = target_frame;
+                        s_resample_boundary[0] = 0.0f;
+                        s_resample_boundary[1] = 0.0f;
+                        net_hal_log("AUDIO", "[SEEK] Salto a frame %llu (%.1f%%)",
+                                    (unsigned long long)target_frame, target_p * 100.0f);
+                    } else {
+                        net_hal_log("AUDIO", "[SEEK] Fuera de rango en buffer para %.1f%%", target_p * 100.0f);
+                    }
+                }
+            }
+
             if (!s_is_playing) {
                 usleep(10000);
                 continue;
@@ -1596,7 +1639,7 @@ void audio_engine_play_track(const char *track_id, const char *title)
 
     s_has_error = false;
     s_last_error_code = 0;
-    snprintf(s_status_message, sizeof(s_status_message), "Conectando...");
+    snprintf(s_status_message, sizeof(s_status_message), "%s", ui_tr(STR_AUDIO_CONNECTING));
 
     memset(s_pending_track_id, 0, sizeof(s_pending_track_id));
     strncpy(s_pending_track_id, track_id, sizeof(s_pending_track_id) - 1);
@@ -1654,6 +1697,9 @@ float audio_engine_get_volume(void)
 
 float audio_engine_get_progress(void)
 {
+    if (s_seek_pending) {
+        return s_seek_target_progress;
+    }
     if (s_total_pcm_frames > 0) {
         float p = (float)((double)s_played_pcm_frames / (double)s_total_pcm_frames);
         if (p < 0.0f) p = 0.0f;
@@ -1665,7 +1711,12 @@ float audio_engine_get_progress(void)
 
 void audio_engine_seek(float progress_0_to_1)
 {
-    (void)progress_0_to_1;
+    if (progress_0_to_1 < 0.0f) progress_0_to_1 = 0.0f;
+    if (progress_0_to_1 > 1.0f) progress_0_to_1 = 1.0f;
+    s_seek_target_progress = progress_0_to_1;
+    s_seek_last_req_ms = net_hal_time_ms();
+    __asm__ volatile("lwsync" ::: "memory");
+    s_seek_pending = true;
 }
 
 void audio_engine_get_vis(float *bands, int num_bands)
@@ -1673,6 +1724,19 @@ void audio_engine_get_vis(float *bands, int num_bands)
     int count = (num_bands < VIS_BANDS) ? num_bands : VIS_BANDS;
     for (int i = 0; i < count; i++) {
         bands[i] = s_vis_bands[i];
+    }
+}
+
+void audio_engine_get_pcm(float *samples, int num_samples)
+{
+    if (!samples || num_samples <= 0) return;
+    int rb = s_vis_pcm_write_buf & 1;
+    int count = (num_samples < VIS_PCM_SAMPLES) ? num_samples : VIS_PCM_SAMPLES;
+    for (int i = 0; i < count; i++) {
+        samples[i] = s_vis_pcm[rb][i];
+    }
+    for (int i = count; i < num_samples; i++) {
+        samples[i] = 0.0f;
     }
 }
 

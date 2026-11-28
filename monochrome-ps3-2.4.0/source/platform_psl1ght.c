@@ -148,6 +148,8 @@ void platform_flip(void)
 /* ── Input ─────────────────────────────────────────────────────── */
 
 static uint16_t s_old_buttons = 0;
+static uint8_t  s_l2_hold = 0;
+static uint8_t  s_r2_hold = 0;
 
 InputAction platform_poll_input(void)
 {
@@ -191,8 +193,22 @@ InputAction platform_poll_input(void)
                 if (pressed & (1 << 7))  return ACT_TRIANGLE;
                 if (pressed & (1 << 10)) return ACT_L1;
                 if (pressed & (1 << 11)) return ACT_R1;
-                if (pressed & (1 << 12)) return ACT_L2;
-                if (pressed & (1 << 13)) return ACT_R2;
+                if (pressed & (1 << 12)) { s_l2_hold = 1; return ACT_L2; }
+                if (pressed & (1 << 13)) { s_r2_hold = 1; return ACT_R2; }
+
+                /* Hold-to-scrub repeat for L2/R2 (works for both DS3 and OEM digital pads) */
+                if (cur & (1 << 12)) {
+                    if (s_l2_hold < 255) s_l2_hold++;
+                    if (s_l2_hold > 14 && (s_l2_hold % 5) == 0) return ACT_L2;
+                } else {
+                    s_l2_hold = 0;
+                }
+                if (cur & (1 << 13)) {
+                    if (s_r2_hold < 255) s_r2_hold++;
+                    if (s_r2_hold > 14 && (s_r2_hold % 5) == 0) return ACT_R2;
+                } else {
+                    s_r2_hold = 0;
+                }
                 if (pressed & (1 << 9))  return ACT_SELECT;
                 if (pressed & (1 << 8))  return ACT_START;
 

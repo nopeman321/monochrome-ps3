@@ -7,6 +7,7 @@
 #include "gfx_engine.h"
 #include "ui_theme.h"
 #include "ui_components.h"
+#include "ui_i18n.h"
 #include "ui_shell.h"
 #include "ui_search.h"
 #include "audio_engine.h"
@@ -43,17 +44,30 @@ void ui_library_render(void) {
         const char *heading = NULL;
         const AppTrack *items = app_state_get_tab_items(g_app_state.active_top_tab, &count, &heading);
 
-        char sec_title[64];
-        snprintf(sec_title, sizeof(sec_title), "BIBLIOTECA // %s", heading ? heading : "");
+        char sec_title[96];
+        snprintf(sec_title, sizeof(sec_title), "%s %s", ui_tr(STR_LIB_HEADER_PREFIX), heading ? heading : "");
         gfx_draw_text(cx, cy, sec_title, 15.0f, TH_TEXT);
         cy += 28;
 
         if (count <= 0) {
-            gfx_draw_rect(cx, cy, content_w, 110, TH_SURFACE);
-            gfx_draw_rect_outline(cx, cy, content_w, 110, TH_BORDER, 1.0f);
-            gfx_draw_text(cx + 24, cy + 34, "[!] NO HAY ELEMENTOS EN ESTA PESTANA DE BIBLIOTECA", 15.0f, TH_TEXT);
-            gfx_draw_text(cx + 24, cy + 62, "Explora en BUSCAR o cambia de pestana con [L1/R1].", 13.0f, TH_TEXT_DIM);
-            gfx_draw_text(cx, y1 - 32, "[D-PAD] NAVEGAR   [X] ABRIR / REPRODUCIR   [L1/R1] PESTAÑAS", 12.0f, TH_TEXT_DIM);
+            gfx_draw_rect(cx, cy, content_w, 116, TH_SURFACE);
+            gfx_draw_rect_outline(cx, cy, content_w, 116, TH_BORDER, 1.0f);
+            gfx_draw_text(cx + 24, cy + 28, ui_tr(STR_LIB_EMPTY_TITLE), 15.0f, TH_TEXT);
+            float hx = (float)(cx + 24);
+            float gy = (float)(cy + 56);
+            float ty = gy + (36.0f - 13.0f * gfx_get_font_scale()) * 0.5f;
+            hx += (float)gfx_draw_text(hx, ty, ui_tr(STR_LIB_EMPTY_SUB), 13.0f, TH_TEXT_DIM) + 10.0f;
+            ui_draw_ds3_glyph(DS3_GLYPH_L1, hx, gy, 36.0f, 36.0f, TH_TEXT);
+            ui_draw_ds3_glyph(DS3_GLYPH_R1, hx + 40.0f, gy, 36.0f, 36.0f, TH_TEXT);
+
+            float fy = (float)(y1 - 42);
+            float fx = (float)cx;
+            float fty = fy + (36.0f - 12.0f * gfx_get_font_scale()) * 0.5f;
+            fx += (float)gfx_draw_text(fx, fty, ui_tr(STR_HINT_NAVIGATE), 12.0f, TH_TEXT_DIM) + 26.0f;
+            fx += ui_draw_glyph_hint(DS3_GLYPH_CROSS, fx, fy, 36.0f, ui_tr(STR_HINT_OPEN_PLAY), 12.0f, TH_TEXT, TH_TEXT_DIM) + 26.0f;
+            ui_draw_ds3_glyph(DS3_GLYPH_L1, fx, fy, 36.0f, 36.0f, TH_TEXT);
+            fx += 40.0f;
+            ui_draw_glyph_hint(DS3_GLYPH_R1, fx, fy, 36.0f, ui_tr(STR_HINT_TABS), 12.0f, TH_TEXT, TH_TEXT_DIM);
             return;
         }
 
@@ -81,17 +95,24 @@ void ui_library_render(void) {
             }
         }
 
-        gfx_draw_text(cx, y1 - 32, "[D-PAD] NAVEGAR   [X] ABRIR / REPRODUCIR   [L1/R1] PESTAÑAS", 12.0f, TH_TEXT_DIM);
+        float fy = (float)(y1 - 42);
+        float fx = (float)cx;
+        float fty = fy + (36.0f - 12.0f * gfx_get_font_scale()) * 0.5f;
+        fx += (float)gfx_draw_text(fx, fty, ui_tr(STR_HINT_NAVIGATE), 12.0f, TH_TEXT_DIM) + 26.0f;
+        fx += ui_draw_glyph_hint(DS3_GLYPH_CROSS, fx, fy, 36.0f, ui_tr(STR_HINT_OPEN_PLAY), 12.0f, TH_TEXT, TH_TEXT_DIM) + 26.0f;
+        ui_draw_ds3_glyph(DS3_GLYPH_L1, fx, fy, 36.0f, 36.0f, TH_TEXT);
+        fx += 40.0f;
+        ui_draw_glyph_hint(DS3_GLYPH_R1, fx, fy, 36.0f, ui_tr(STR_HINT_TABS), 12.0f, TH_TEXT, TH_TEXT_DIM);
     } else if (g_app_state.active_section == SEC_PLAYLISTS) {
-        gfx_draw_text(cx, cy, "PLAYLISTS //", 15.0f, TH_TEXT);
+        gfx_draw_text(cx, cy, ui_tr(STR_PLAYLISTS_HEADER), 15.0f, TH_TEXT);
         cy += 28;
 
         int count = (int)g_app_state.playlist_count;
         if (count <= 0) {
             gfx_draw_rect(cx, cy, content_w, 110, TH_SURFACE);
             gfx_draw_rect_outline(cx, cy, content_w, 110, TH_BORDER, 1.0f);
-            gfx_draw_text(cx + 24, cy + 34, "[!] NO HAY PLAYLISTS GUARDADAS", 15.0f, TH_TEXT);
-            gfx_draw_text(cx + 24, cy + 62, "Crea y sincroniza listas de reproduccion desde la API de Monochrome.", 13.0f, TH_TEXT_DIM);
+            gfx_draw_text(cx + 24, cy + 34, ui_tr(STR_PLAYLISTS_EMPTY_TITLE), 15.0f, TH_TEXT);
+            gfx_draw_text(cx + 24, cy + 62, ui_tr(STR_PLAYLISTS_EMPTY_SUB), 13.0f, TH_TEXT_DIM);
             return;
         }
 
@@ -116,14 +137,21 @@ void ui_library_render(void) {
             }
         }
 
-        gfx_draw_text(cx, y1 - 32, "[D-PAD] NAVEGAR   [X] REPRODUCIR   [L1/R1] PESTAÑAS", 12.0f, TH_TEXT_DIM);
+        float fy = (float)(y1 - 42);
+        float fx = (float)cx;
+        float fty = fy + (36.0f - 12.0f * gfx_get_font_scale()) * 0.5f;
+        fx += (float)gfx_draw_text(fx, fty, ui_tr(STR_HINT_NAVIGATE), 12.0f, TH_TEXT_DIM) + 26.0f;
+        fx += ui_draw_glyph_hint(DS3_GLYPH_CROSS, fx, fy, 36.0f, ui_tr(STR_HINT_PLAY), 12.0f, TH_TEXT, TH_TEXT_DIM) + 26.0f;
+        ui_draw_ds3_glyph(DS3_GLYPH_L1, fx, fy, 36.0f, 36.0f, TH_TEXT);
+        fx += 40.0f;
+        ui_draw_glyph_hint(DS3_GLYPH_R1, fx, fy, 36.0f, ui_tr(STR_HINT_TABS), 12.0f, TH_TEXT, TH_TEXT_DIM);
     } else if (g_app_state.active_section == SEC_INSTANCES) {
-        gfx_draw_text(cx, cy, "INSTANCIAS //", 15.0f, TH_TEXT);
+        gfx_draw_text(cx, cy, ui_tr(STR_INSTANCES_HEADER), 15.0f, TH_TEXT);
         cy += 28;
         gfx_draw_rect(cx, cy, content_w, 110, TH_SURFACE);
         gfx_draw_rect_outline(cx, cy, content_w, 110, TH_BORDER, 1.0f);
-        gfx_draw_text(cx + 24, cy + 34, "NODOS MONOCHROME ACTIVOS", 15.0f, TH_TEXT);
-        gfx_draw_text(cx + 24, cy + 62, "tracks.monochrome.st [ONLINE - FLAC LOSSLESS STREAMING]", 13.0f, TH_TEXT);
+        gfx_draw_text(cx + 24, cy + 34, ui_tr(STR_INSTANCES_ACTIVE), 15.0f, TH_TEXT);
+        gfx_draw_text(cx + 24, cy + 62, ui_tr(STR_INSTANCES_NODE_DESC), 13.0f, TH_TEXT);
     }
 }
 
