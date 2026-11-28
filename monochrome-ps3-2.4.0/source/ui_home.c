@@ -27,47 +27,48 @@ void ui_home_init(void) {
 static void render_hero(int x, int y, int w, int h, const AppTrack *track) {
     gfx_draw_rect(x, y, w, h, TH_SURFACE);
     gfx_draw_rect_outline(x, y, w, h, TH_BORDER, 1.0f);
-    gfx_draw_text(x + 20, y + 12, ui_tr(STR_HOME_FEATURED), 13.0f, TH_TEXT_DIM);
+    gfx_draw_text(x + 20, y + 14, ui_tr(STR_HOME_FEATURED), 13.0f, TH_TEXT_DIM);
 
-    int csize = 128;
-    int cx = x + 48;
-    int cy = y + 60;
+    int cx = x + 24;
+    int cy = y + 36;
+    int csize = 180;
     if (track && track->cover_url[0]) {
         GfxTexture tex;
         if (cover_art_get_texture(track->cover_url, &tex) && tex.uploaded) {
             gfx_draw_sprite(&tex, cx, cy, csize, csize, 0, 0, 1, 1, 0xFFFFFFFF);
+            gfx_draw_rect_outline(cx, cy, csize, csize, TH_BORDER, 1.0f);
         } else {
             gfx_draw_rect(cx, cy, csize, csize, TH_SURFACE_2);
+            gfx_draw_rect_outline(cx, cy, csize, csize, TH_BORDER, 1.0f);
             char init[4] = {0};
             if (track->title[0]) init[0] = (char)toupper((unsigned char)track->title[0]);
             else init[0] = '?';
-            int init_size = 40;
+            int init_size = 48;
             gfx_draw_text(cx + (csize - init_size) / 2, cy + (csize - init_size) / 2, init, (float)init_size, TH_TEXT_DIM);
             cover_art_load(track->cover_url, g_app_state.cover_mode);
         }
     } else {
         gfx_draw_rect(cx, cy, csize, csize, TH_SURFACE_2);
-        int mc_size = 40;
+        gfx_draw_rect_outline(cx, cy, csize, csize, TH_BORDER, 1.0f);
+        int mc_size = 48;
         gfx_draw_text(cx + (csize - mc_size * 2) / 2, cy + (csize - mc_size) / 2, "MC", (float)mc_size, TH_TEXT_DIM);
     }
-    ui_draw_cover_frame((float)cx, (float)cy, (float)csize, TH_BORDER_LT);
 
-    int info_x = cx + csize + 44;
     const char *badge = audio_engine_is_playing() ? ui_tr(STR_HOME_BADGE_PLAYING) : ui_tr(STR_HOME_BADGE_READY);
     uint32_t badge_color = audio_engine_is_playing() ? TH_ACCENT_LT : TH_TEXT_DIM;
-    gfx_draw_text(info_x, y + 40, badge, 12.0f, badge_color);
+    gfx_draw_text(cx + csize + 28, cy + 8, badge, 12.0f, badge_color);
 
     const char *title = (track && track->title[0]) ? track->title : "Monochrome Music";
     const char *artist = (track && track->artist[0]) ? track->artist : ui_tr(STR_HOME_DEFAULT_ARTIST);
     const char *album = (track && track->album[0]) ? track->album : ui_tr(STR_HOME_DEFAULT_ALBUM);
 
-    gfx_draw_text_clipped(info_x, y + 64, (float)(w - (info_x - x) - 24), title, 22.0f, TH_TEXT);
-    gfx_draw_text_clipped(info_x, y + 96, (float)(w - (info_x - x) - 24), artist, 16.0f, TH_TEXT_DIM);
-    gfx_draw_text_clipped(info_x, y + 124, (float)(w - (info_x - x) - 24), album, 14.0f, TH_BORDER_LT);
+    gfx_draw_text_clipped(cx + csize + 28, cy + 32, (float)(w - csize - 80), title, 22.0f, TH_TEXT);
+    gfx_draw_text_clipped(cx + csize + 28, cy + 64, (float)(w - csize - 80), artist, 16.0f, TH_TEXT_DIM);
+    gfx_draw_text_clipped(cx + csize + 28, cy + 92, (float)(w - csize - 80), album, 14.0f, TH_BORDER_LT);
 
     /* Badges tecnicos (dimensionados dinamicamente segun escala de fuente) */
-    int bx = info_x;
-    int by = y + 162;
+    int bx = cx + csize + 28;
+    int by = cy + 126;
     float fscale = gfx_get_font_scale();
 
     const char *b1_txt = "FLAC 48kHz / 24-bit";

@@ -45,7 +45,6 @@ typedef enum {
 void ui_draw_ds3_glyph(Ds3GlyphId glyph, float x, float y, float w, float h, uint32_t tint);
 float ui_draw_glyph_hint(Ds3GlyphId glyph, float x, float y, float glyph_sz,
                          const char *label, float font_sz, uint32_t glyph_tint, uint32_t text_tint);
-void ui_draw_cover_frame(float cover_x, float cover_y, float cover_size, uint32_t tint);
 
 /* ── album_card_render ───────────────────────────────────────────── */
 /* Tarjeta de álbum/item en coordenadas virtuales 1920x1080.           */

@@ -13,8 +13,14 @@
 #include "cover_art.h"
 #include "audio_engine.h"
 
+#include <ppu-types.h>
+#include "ui_frame_hud_cross_png.h"
+
 #define VIS_SPECTRUM_BARS 32
 #define PURE_WHITE        0xFFFFFFFFu
+
+static GfxTexture s_tex_frame_cross;
+static bool       s_assets_loaded = false;
 
 static uint64_t   s_vis_last_usec = 0;
 static float      s_vis_phase = 0.0f;
@@ -34,8 +40,27 @@ static uint32_t lerp_rgba(uint32_t c0, uint32_t c1, float t)
     return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
+static void load_embedded_tex(const uint8_t *png_buf, uint32_t png_size, GfxTexture *out)
+{
+    if (!png_buf || png_size == 0 || !out || out->uploaded) return;
+    uint8_t *rgba = NULL;
+    int w = 0, h = 0;
+    if (gfx_decode_png_memory(png_buf, (size_t)png_size, &rgba, &w, &h) == 0 && rgba) {
+        gfx_upload_rgba_texture(rgba, w, h, out);
+        free(rgba);
+    }
+}
+
+static void ensure_assets_loaded(void)
+{
+    if (s_assets_loaded) return;
+    s_assets_loaded = true;
+    load_embedded_tex(ui_frame_hud_cross_png, ui_frame_hud_cross_png_size, &s_tex_frame_cross);
+}
+
 void ui_visualizer_init(void)
 {
+    ensure_assets_loaded();
     memset(s_smooth_vis, 0, sizeof(s_smooth_vis));
     memset(s_smooth_pcm, 0, sizeof(s_smooth_pcm));
     s_vis_last_usec = 0;
@@ -270,6 +295,7 @@ void ui_visualizer_render(void)
         return;
     }
 
+    ensure_assets_loaded();
     gfx_set_background_dim(0.45f);
 
     float dt = ui_anim_dt(&s_vis_last_usec);
@@ -310,9 +336,8 @@ void ui_visualizer_render(void)
     if (frame_size > 480.0f) frame_size = 480.0f;
     float frame_x = left_x + (left_w - frame_size) * 0.5f;
     float frame_y = 116.0f;
-    /* Align cover art cleanly inside ui_frame_hud_cross.png transparent aperture (71.1%) */
-    float cover_size = frame_size * 0.711f;
-    float cover_pad = (frame_size - cover_size) * 0.5f;
+    float cover_pad = frame_size * 0.088f;
+    float cover_size = frame_size - cover_pad * 2.0f;
     float cover_x = frame_x + cover_pad;
     float cover_y = frame_y + cover_pad;
 
@@ -330,7 +355,12 @@ void ui_visualizer_render(void)
         gfx_draw_text(cover_x + cover_size * 0.42f, cover_y + cover_size * 0.42f, "MC", 40.0f, TH_TEXT_DIM);
     }
 
-    ui_draw_cover_frame(cover_x, cover_y, cover_size, TH_BORDER_LT);
+    if (s_tex_frame_cross.uploaded) {
+        gfx_draw_sprite(&s_tex_frame_cross, frame_x, frame_y, frame_size, frame_size,
+                        0.0f, 0.0f, 1.0f, 1.0f, TH_TEXT);
+    } else {
+        gfx_draw_rect_outline(frame_x, frame_y, frame_size, frame_size, TH_BORDER_LT, 2.0f);
+    }
 
     const char *title = (g_app_state.has_current_track && g_app_state.current_track.title[0])
                         ? g_app_state.current_track.title : ui_tr(STR_VIZ_NO_PLAYBACK);

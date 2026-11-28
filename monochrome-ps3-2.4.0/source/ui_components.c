@@ -3,7 +3,6 @@
 #include "ui_i18n.h"
 #include <ppu-types.h>
 #include "ui_glyphs_ds3_sheet_png.h"
-#include "ui_frame_hud_cross_png.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,8 +10,6 @@
 
 static GfxTexture s_tex_ds3_sheet;
 static bool       s_ds3_sheet_attempted = false;
-static GfxTexture s_tex_cover_frame;
-static bool       s_cover_frame_attempted = false;
 
 static void ensure_ds3_sheet(void)
 {
@@ -25,37 +22,6 @@ static void ensure_ds3_sheet(void)
             gfx_upload_rgba_texture(rgba, w, h, &s_tex_ds3_sheet);
             free(rgba);
         }
-    }
-}
-
-static void ensure_cover_frame(void)
-{
-    if (s_cover_frame_attempted) return;
-    s_cover_frame_attempted = true;
-    if (ui_frame_hud_cross_png_size > 0) {
-        uint8_t *rgba = NULL;
-        int w = 0, h = 0;
-        if (gfx_decode_png_memory(ui_frame_hud_cross_png, (size_t)ui_frame_hud_cross_png_size, &rgba, &w, &h) == 0 && rgba) {
-            gfx_upload_rgba_texture(rgba, w, h, &s_tex_cover_frame);
-            free(rgba);
-        }
-    }
-}
-
-void ui_draw_cover_frame(float cover_x, float cover_y, float cover_size, uint32_t tint)
-{
-    /* ui_frame_hud_cross.png inner transparent aperture is 182/256 (0.711) */
-    float frame_size = cover_size / 0.711f;
-    float pad = (frame_size - cover_size) * 0.5f;
-    float fx = cover_x - pad;
-    float fy = cover_y - pad;
-    gfx_draw_rect_outline(cover_x, cover_y, cover_size, cover_size, TH_BORDER, 1.0f);
-    ensure_cover_frame();
-    if (s_tex_cover_frame.uploaded) {
-        gfx_draw_sprite(&s_tex_cover_frame, fx, fy, frame_size, frame_size,
-                        0.0f, 0.0f, 1.0f, 1.0f, tint);
-    } else {
-        gfx_draw_rect_outline(fx, fy, frame_size, frame_size, TH_BORDER_LT, 2.0f);
     }
 }
 
