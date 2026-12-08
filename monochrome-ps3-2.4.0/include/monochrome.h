@@ -10,8 +10,8 @@
 #include <stddef.h>
 
 #define APP_TITLE          "Monochrome"
-#define APP_VERSION        "02.40"
-#define APP_DISPLAY_VERSION "v2.4.0"
+#define APP_VERSION        "02.50"
+#define APP_DISPLAY_VERSION "v2.5.0"
 #define APP_TITLEID        "MONO00024"
 
 #ifndef APP_BUILD_SHA
@@ -51,7 +51,7 @@ typedef enum {
 } BgThemeMode;
 
 #define ACCENT_PALETTE_COUNT   16
-#define FONT_SIZE_PRESET_COUNT 4
+#define FONT_SIZE_PRESET_COUNT 7
 
 /* ── Interface languages ─────────────────────────────────────────── */
 typedef enum {

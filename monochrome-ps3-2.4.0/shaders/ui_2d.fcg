@@ -1,0 +1,9 @@
+void main(
+    float4 inCol : COLOR0,
+    float2 inUV  : TEXCOORD0,
+    uniform sampler2D uTex : TEXUNIT0,
+    out float4 outCol : COLOR
+)
+{
+    outCol = tex2D(uTex, inUV) * inCol;
+}

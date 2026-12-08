@@ -7,6 +7,7 @@
 #include "app_state.h"
 #include "gfx_engine.h"
 #include "ui_theme.h"
+#include "ui_anim.h"
 #include "ui_components.h"
 #include "ui_i18n.h"
 #include "ui_shell.h"
@@ -48,9 +49,14 @@ static int  s_last_played_idx = -1;
 static bool s_result_failed[MAX_SEARCH_RESULTS];
 static bool s_fallback_exhausted = false;
 
-/* El teclado permanece siempre visible en la pantalla Search (no se puede ocultar) */
+static UiSmoothList s_search_list;
+static UiSpring     s_kb_x_spring, s_kb_y_spring, s_kb_w_spring;
+static bool         s_kb_spring_init = false;
+static uint64_t     s_search_last_usec = 0ULL;
+static float        s_search_elapsed   = 0.0f;
+
 bool ui_search_is_keyboard_open(void) {
-    return true;
+    return !s_focus_in_results;
 }
 
 void ui_search_init(void) {
@@ -66,6 +72,10 @@ void ui_search_init(void) {
     s_last_tab = TAB_ALL;
     s_drilldown_tracks = false;
     s_drilldown_title[0] = '\0';
+    ui_smooth_list_init(&s_search_list);
+    s_kb_spring_init = false;
+    s_search_last_usec = 0ULL;
+    s_search_elapsed = 0.0f;
 }
 
 void ui_search_start_initial(const char *query) {
@@ -327,52 +337,119 @@ void ui_search_update(void) {
 }
 
 void ui_search_render(void) {
+    float dt = ui_anim_dt(&s_search_last_usec);
+    s_search_elapsed += dt;
+
     int x0, y0, x1, y1;
     shell_get_main_area(&x0, &y0, &x1, &y1);
-    int mw = x1 - x0;
-    int cx = x0 + 24;
-    int cy = y0 + 10;
-    int content_w = mw - 48;
+    float tox = 0.0f, toy = 0.0f;
+    shell_get_transition_offset(&tox, &toy);
 
-    /* Detección de cambio de pestaña superior */
+    int mw = x1 - x0;
+    int cx = x0 + 28 + (int)tox;
+    int cy = y0 + 12 + (int)toy;
+    int content_w = mw - 56;
+
+    /* Deteccion de cambio de pestana superior */
     if (g_app_state.active_top_tab != s_last_tab) {
         s_last_tab = g_app_state.active_top_tab;
         s_cursor = 0;
         s_drilldown_tracks = false;
         s_drilldown_title[0] = '\0';
+        s_search_list.initialized = false;
     }
 
-    int hdr_w = gfx_draw_text(cx, cy, ui_tr(STR_SEARCH_HEADER), 15.0f, TH_TEXT);
+    int hdr_w = gfx_draw_text((float)cx, (float)cy, ui_tr(STR_SEARCH_HEADER), UI_FONT_SUBTITLE, TH_TEXT);
     if (s_fallback_exhausted) {
-        gfx_draw_text_clipped((float)(cx + hdr_w + 24), (float)(cy + 2),
-                              (float)(content_w - hdr_w - 24), ui_tr(STR_SEARCH_404_HINT), 12.0f, TH_TEXT_DIM);
+        gfx_draw_text_clipped((float)(cx + hdr_w + 24), (float)(cy + 4),
+                              (float)(content_w - hdr_w - 24), ui_tr(STR_SEARCH_404_HINT), UI_FONT_MICRO, TH_TEXT_DIM);
     }
-    cy += 24;
+    cy += 32;
 
-    /* Barra de búsqueda estilo terminal */
+    /* Barra de busqueda estilo terminal con cursor parpadeante */
     uint32_t border = (!s_focus_in_results) ? TH_BORDER_LT : TH_BORDER;
-    int bar_h = 36;
+    int bar_h = 44;
     gfx_draw_rect(cx, cy, content_w, bar_h, TH_SURFACE_2);
-    gfx_draw_rect_outline(cx, cy, content_w, bar_h, border, 1.0f);
+    gfx_draw_rect_outline(cx, cy, content_w, bar_h, border, (!s_focus_in_results) ? 2.0f : 1.0f);
     char qbuf[256];
+    bool blink_on = (((int)(s_search_elapsed * 2.0f)) & 1) == 0;
     if (s_query[0]) {
-        snprintf(qbuf, sizeof(qbuf), "> %s_", s_query);
+        snprintf(qbuf, sizeof(qbuf), "> %s%s", s_query, (!s_focus_in_results && blink_on) ? "_" : "");
     } else {
         snprintf(qbuf, sizeof(qbuf), "%s", ui_tr(STR_SEARCH_PLACEHOLDER));
     }
     uint32_t qcolor = s_query[0] ? TH_TEXT : TH_TEXT_DIM;
-    gfx_draw_text_clipped(cx + 16, cy + 10, (float)(content_w - 32), qbuf, 14.0f, qcolor);
+    float q_ty = (float)cy + ((float)bar_h - gfx_get_text_height(UI_FONT_BODY)) * 0.5f;
+    gfx_draw_text_clipped((float)(cx + 18), q_ty, (float)(content_w - 36), qbuf, UI_FONT_BODY, qcolor);
     cy += bar_h + 8;
 
-    /* ── Teclado QWERTY Permanente (no se oculta jamás) ── */
-    int key_w = 88, key_h = 32, gap = 8;
-    int kb_total_w = 10 * key_w + 9 * gap; /* 952 px */
+    /* ── Teclado QWERTY Permanente con cursor 2D suavizado ── */
+    int key_w = 92, key_h = 34, gap = 8;
+    int kb_total_w = 10 * key_w + 9 * gap; /* 992 px */
     int kb_x = cx + (content_w - kb_total_w) / 2;
     if (kb_x < cx) kb_x = cx;
     int kb_y = cy;
 
     int row_offsets[4] = { 0, 0, (kb_total_w - (9 * key_w + 8 * gap)) / 2, (kb_total_w - (7 * key_w + 6 * gap)) / 2 };
 
+    int by = kb_y + 4 * (key_h + 5) + 4;
+    int btn_gap = 12;
+    int bw = (kb_total_w - 3 * btn_gap) / 4;
+    int bh = 40;
+
+    /* Calcular rectangulo objetivo del cursor del teclado */
+    float tgt_kx = (float)kb_x, tgt_ky = (float)kb_y, tgt_kw = (float)key_w;
+    if (kb_row < 4) {
+        tgt_kx = (float)(kb_x + row_offsets[kb_row] + kb_col * (key_w + gap));
+        tgt_ky = (float)(kb_y + kb_row * (key_h + 5));
+        tgt_kw = (float)key_w;
+    } else {
+        tgt_kx = (float)(kb_x + kb_col * (bw + btn_gap));
+        tgt_ky = (float)by;
+        tgt_kw = (float)bw;
+    }
+    if (!s_kb_spring_init) {
+        ui_spring_init(&s_kb_x_spring, tgt_kx, 1050.0f, 0.92f);
+        ui_spring_init(&s_kb_y_spring, tgt_ky, 1050.0f, 0.92f);
+        ui_spring_init(&s_kb_w_spring, tgt_kw, 1050.0f, 0.92f);
+        s_kb_spring_init = true;
+    } else {
+        s_kb_x_spring.target = tgt_kx;
+        s_kb_y_spring.target = tgt_ky;
+        s_kb_w_spring.target = tgt_kw;
+        ui_spring_step(&s_kb_x_spring, dt);
+        ui_spring_step(&s_kb_y_spring, dt);
+        ui_spring_step(&s_kb_w_spring, dt);
+    }
+
+    /* Pass 1: fondos de teclas */
+    for (int r = 0; r < 4; r++) {
+        const char *row = KB_ROWS[r];
+        int rowlen = (int)strlen(row);
+        int rx = kb_x + row_offsets[r];
+        for (int c = 0; c < rowlen; c++) {
+            int kx = rx + c * (key_w + gap);
+            int ky = kb_y + r * (key_h + 5);
+            gfx_draw_rect(kx, ky, key_w, key_h, TH_SURFACE_2);
+            gfx_draw_rect_outline(kx, ky, key_w, key_h, TH_BORDER, 1.0f);
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        int bx = kb_x + i * (bw + btn_gap);
+        gfx_draw_rect(bx, by, bw, bh, TH_SURFACE_2);
+        gfx_draw_rect_outline(bx, by, bw, bh, TH_BORDER, 1.0f);
+    }
+
+    /* Pass 2: cursor deslizante sobre tecla/boton activo */
+    if (!s_focus_in_results && g_app_state.focus_zone == ZONE_MAIN_CONTENT) {
+        float cur_h = (kb_row < 4) ? (float)key_h : (float)bh;
+        gfx_draw_rect(s_kb_x_spring.value, s_kb_y_spring.value, s_kb_w_spring.value, cur_h, TH_ACTIVE_BG);
+        gfx_draw_rect_outline(s_kb_x_spring.value, s_kb_y_spring.value, s_kb_w_spring.value, cur_h, TH_ACCENT_LT, 2.0f);
+    }
+
+    /* Pass 3: etiquetas de teclas */
+    float key_font = 20.0f;
+    float key_th = gfx_get_text_height(key_font);
     for (int r = 0; r < 4; r++) {
         const char *row = KB_ROWS[r];
         int rowlen = (int)strlen(row);
@@ -380,18 +457,16 @@ void ui_search_render(void) {
         for (int c = 0; c < rowlen; c++) {
             char ch[2] = { row[c], '\0' };
             int kx = rx + c * (key_w + gap);
-            int ky = kb_y + r * (key_h + 4);
-            bool focused = (!s_focus_in_results && kb_row == r && kb_col == c);
-            uint32_t bg = focused ? TH_ACTIVE_BG : TH_SURFACE_2;
+            int ky = kb_y + r * (key_h + 5);
+            bool focused = (!s_focus_in_results && g_app_state.focus_zone == ZONE_MAIN_CONTENT && kb_row == r && kb_col == c);
             uint32_t fg = focused ? TH_ACTIVE_TEXT : TH_TEXT;
-            gfx_draw_rect(kx, ky, key_w, key_h, bg);
-            gfx_draw_rect_outline(kx, ky, key_w, key_h, focused ? TH_BORDER_LT : TH_BORDER, 1.0f);
-            gfx_draw_text(kx + (key_w - 14) / 2, ky + (key_h - 14) / 2, ch, 14.0f, fg);
+            int cw = gfx_measure_text(ch, key_font);
+            gfx_draw_text((float)kx + ((float)key_w - (float)cw) * 0.5f,
+                          (float)ky + ((float)key_h - key_th) * 0.5f, ch, key_font, fg);
         }
     }
 
     /* Fila de comandos con sprites DualShock 3 */
-    int by = kb_y + 4 * (key_h + 4) + 4;
     const char *btns[4] = {
         ui_tr(STR_SEARCH_BTN_SPACE),
         ui_tr(STR_SEARCH_BTN_DEL),
@@ -404,287 +479,260 @@ void ui_search_render(void) {
         DS3_GLYPH_SELECT,
         DS3_GLYPH_START
     };
-    int btn_gap = 12;
-    int bw = (kb_total_w - 3 * btn_gap) / 4;
-    int bh = 38;
-    float fscale = gfx_get_font_scale();
     for (int i = 0; i < 4; i++) {
         int bx = kb_x + i * (bw + btn_gap);
-        bool focused = (!s_focus_in_results && kb_row == 4 && kb_col == i);
-        uint32_t bg = focused ? TH_ACTIVE_BG : TH_SURFACE_2;
+        bool focused = (!s_focus_in_results && g_app_state.focus_zone == ZONE_MAIN_CONTENT && kb_row == 4 && kb_col == i);
         uint32_t fg = focused ? TH_ACTIVE_TEXT : TH_TEXT;
-        gfx_draw_rect(bx, by, bw, bh, bg);
-        gfx_draw_rect_outline(bx, by, bw, bh, focused ? TH_BORDER_LT : TH_BORDER, 1.0f);
-        float btn_text_w = (float)ui_utf8_char_count(btns[i]) * 12.0f * fscale;
-        float glyph_sz = 32.0f;
+        float btn_text_w = (float)gfx_measure_text(btns[i], UI_FONT_MICRO);
+        float glyph_sz = 30.0f;
         float total_w = glyph_sz + 6.0f + btn_text_w;
         float gx = (float)bx + ((float)bw - total_w) * 0.5f;
-        if (gx < (float)bx + 6.0f) gx = (float)bx + 6.0f;
+        if (gx < (float)bx + 8.0f) gx = (float)bx + 8.0f;
         ui_draw_glyph_hint(btn_glyphs[i], gx, (float)by + ((float)bh - glyph_sz) * 0.5f,
-                           glyph_sz, btns[i], 12.0f, fg, fg);
+                           glyph_sz, btns[i], UI_FONT_MICRO, fg, fg);
     }
 
-    /* Barra de ayuda / leyenda con sprites centrada en content_w */
+    /* Barra de ayuda / leyenda medida dinamicamente */
     int leg_y = by + bh + 6;
-    float leg_gsz = (fscale > 1.1f) ? 26.0f : 30.0f;
-    float leg_gap = 12.0f;
-    float leg_char_w = 11.0f * fscale;
+    float leg_font = 15.0f;
+    float leg_gsz = 28.0f;
+    float leg_gap = 18.0f;
     float est_leg_w =
-        (float)ui_utf8_char_count(ui_tr(STR_SEARCH_LEG_MOVE)) * leg_char_w + leg_gap +
-        (leg_gsz + 6.0f + (float)ui_utf8_char_count(ui_tr(STR_SEARCH_LEG_TYPE)) * leg_char_w) + leg_gap +
-        (leg_gsz + 6.0f + (float)ui_utf8_char_count(ui_tr(STR_SEARCH_LEG_SEARCH)) * leg_char_w) + leg_gap +
-        (leg_gsz + 6.0f + (float)ui_utf8_char_count(ui_tr(STR_SEARCH_LEG_DEL)) * leg_char_w) + leg_gap +
-        (leg_gsz + 6.0f + (float)ui_utf8_char_count(ui_tr(STR_SEARCH_LEG_SPACE)) * leg_char_w) + leg_gap +
-        (leg_gsz + 6.0f + (float)ui_utf8_char_count(ui_tr(STR_SEARCH_LEG_CLEAR)) * leg_char_w) + leg_gap +
-        (leg_gsz + 6.0f + (float)ui_utf8_char_count(ui_tr(STR_SEARCH_LEG_MENU)) * leg_char_w);
+        (float)gfx_measure_text(ui_tr(STR_SEARCH_LEG_MOVE), leg_font) + leg_gap +
+        (leg_gsz + 6.0f + (float)gfx_measure_text(ui_tr(STR_SEARCH_LEG_TYPE), leg_font)) + leg_gap +
+        (leg_gsz + 6.0f + (float)gfx_measure_text(ui_tr(STR_SEARCH_LEG_SEARCH), leg_font)) + leg_gap +
+        (leg_gsz + 6.0f + (float)gfx_measure_text(ui_tr(STR_SEARCH_LEG_DEL), leg_font)) + leg_gap +
+        (leg_gsz + 6.0f + (float)gfx_measure_text(ui_tr(STR_SEARCH_LEG_SPACE), leg_font)) + leg_gap +
+        (leg_gsz + 6.0f + (float)gfx_measure_text(ui_tr(STR_SEARCH_LEG_CLEAR), leg_font)) + leg_gap +
+        (leg_gsz + 6.0f + (float)gfx_measure_text(ui_tr(STR_SEARCH_LEG_MENU), leg_font));
     float lx = (est_leg_w < (float)content_w) ? ((float)cx + ((float)content_w - est_leg_w) * 0.5f) : (float)cx;
-    float leg_ty = (float)leg_y + (leg_gsz - leg_char_w) * 0.5f;
-    lx += (float)gfx_draw_text(lx, leg_ty, ui_tr(STR_SEARCH_LEG_MOVE), 11.0f, TH_TEXT_DIM) + leg_gap;
-    lx += ui_draw_glyph_hint(DS3_GLYPH_CROSS, lx, (float)leg_y, leg_gsz, ui_tr(STR_SEARCH_LEG_TYPE), 11.0f, TH_TEXT, TH_TEXT_DIM) + leg_gap;
-    lx += ui_draw_glyph_hint(DS3_GLYPH_START, lx, (float)leg_y, leg_gsz, ui_tr(STR_SEARCH_LEG_SEARCH), 11.0f, TH_TEXT, TH_TEXT_DIM) + leg_gap;
-    lx += ui_draw_glyph_hint(DS3_GLYPH_SQUARE, lx, (float)leg_y, leg_gsz, ui_tr(STR_SEARCH_LEG_DEL), 11.0f, TH_TEXT, TH_TEXT_DIM) + leg_gap;
-    lx += ui_draw_glyph_hint(DS3_GLYPH_TRIANGLE, lx, (float)leg_y, leg_gsz, ui_tr(STR_SEARCH_LEG_SPACE), 11.0f, TH_TEXT, TH_TEXT_DIM) + leg_gap;
-    lx += ui_draw_glyph_hint(DS3_GLYPH_SELECT, lx, (float)leg_y, leg_gsz, ui_tr(STR_SEARCH_LEG_CLEAR), 11.0f, TH_TEXT, TH_TEXT_DIM) + leg_gap;
-    ui_draw_glyph_hint(DS3_GLYPH_CIRCLE, lx, (float)leg_y, leg_gsz, ui_tr(STR_SEARCH_LEG_MENU), 11.0f, TH_TEXT, TH_TEXT_DIM);
+    float leg_ty = (float)leg_y + (leg_gsz - gfx_get_text_height(leg_font)) * 0.5f;
+    lx += (float)gfx_draw_text(lx, leg_ty, ui_tr(STR_SEARCH_LEG_MOVE), leg_font, TH_TEXT_DIM) + leg_gap;
+    lx += ui_draw_glyph_hint(DS3_GLYPH_CROSS, lx, (float)leg_y, leg_gsz, ui_tr(STR_SEARCH_LEG_TYPE), leg_font, TH_TEXT, TH_TEXT_DIM) + leg_gap;
+    lx += ui_draw_glyph_hint(DS3_GLYPH_START, lx, (float)leg_y, leg_gsz, ui_tr(STR_SEARCH_LEG_SEARCH), leg_font, TH_TEXT, TH_TEXT_DIM) + leg_gap;
+    lx += ui_draw_glyph_hint(DS3_GLYPH_SQUARE, lx, (float)leg_y, leg_gsz, ui_tr(STR_SEARCH_LEG_DEL), leg_font, TH_TEXT, TH_TEXT_DIM) + leg_gap;
+    lx += ui_draw_glyph_hint(DS3_GLYPH_TRIANGLE, lx, (float)leg_y, leg_gsz, ui_tr(STR_SEARCH_LEG_SPACE), leg_font, TH_TEXT, TH_TEXT_DIM) + leg_gap;
+    lx += ui_draw_glyph_hint(DS3_GLYPH_SELECT, lx, (float)leg_y, leg_gsz, ui_tr(STR_SEARCH_LEG_CLEAR), leg_font, TH_TEXT, TH_TEXT_DIM) + leg_gap;
+    ui_draw_glyph_hint(DS3_GLYPH_CIRCLE, lx, (float)leg_y, leg_gsz, ui_tr(STR_SEARCH_LEG_MENU), leg_font, TH_TEXT, TH_TEXT_DIM);
 
     /* Separador horizontal */
-    int div_y = leg_y + (int)leg_gsz + 4;
+    int div_y = leg_y + (int)leg_gsz + 6;
     gfx_draw_rect(cx, div_y, content_w, 1, TH_BORDER);
 
-    /* ── Área de Resultados (siempre visible bajo el teclado) ── */
-    int res_y = div_y + 8;
-    int res_h = (y1 - 10) - res_y;
+    /* ── Area de Resultados ── */
+    int res_y = div_y + 10;
+    int res_h = (y1 - 12) - res_y;
+    if (res_h < 80) res_h = 80;
 
     if (s_busy) {
-        gfx_draw_rect(cx, res_y, content_w, 70, TH_SURFACE);
-        gfx_draw_rect_outline(cx, res_y, content_w, 70, TH_BORDER, 1.0f);
-        gfx_draw_text(cx + 24, res_y + 26, ui_tr(STR_SEARCH_BUSY), 14.0f, TH_TEXT);
+        gfx_draw_rect(cx, res_y, content_w, 84, TH_SURFACE);
+        gfx_draw_rect_outline(cx, res_y, content_w, 84, TH_BORDER, 1.0f);
+        float pulse = 0.55f + 0.45f * ui_sin_lut(s_search_elapsed * 5.0f);
+        gfx_draw_text((float)(cx + 24), (float)(res_y + 30), ui_tr(STR_SEARCH_BUSY), UI_FONT_BODY,
+                      ui_color_lerp(TH_TEXT_DIM, TH_TEXT, pulse));
         return;
     }
 
     if (s_error) {
-        gfx_draw_rect(cx, res_y, content_w, 80, TH_SURFACE);
-        gfx_draw_rect_outline(cx, res_y, content_w, 80, TH_BORDER, 1.0f);
-        gfx_draw_text(cx + 24, res_y + 20, ui_tr(STR_SEARCH_ERR_TITLE), 14.0f, TH_TEXT);
-        gfx_draw_text(cx + 24, res_y + 46, ui_tr(STR_SEARCH_ERR_SUB), 12.0f, TH_TEXT_DIM);
+        gfx_draw_rect(cx, res_y, content_w, 96, TH_SURFACE);
+        gfx_draw_rect_outline(cx, res_y, content_w, 96, TH_BORDER, 1.0f);
+        gfx_draw_text((float)(cx + 24), (float)(res_y + 20), ui_tr(STR_SEARCH_ERR_TITLE), UI_FONT_BODY, TH_TEXT);
+        gfx_draw_text((float)(cx + 24), (float)(res_y + 54), ui_tr(STR_SEARCH_ERR_SUB), UI_FONT_CAPTION, TH_TEXT_DIM);
         return;
     }
 
     if (s_drilldown_tracks) {
         char sub[256];
         snprintf(sub, sizeof(sub), ui_tr(STR_SEARCH_ALBUM_HDR_FMT), s_drilldown_title);
-        ui_draw_ds3_glyph(DS3_GLYPH_CIRCLE, (float)cx, (float)res_y, 30.0f, 30.0f, TH_TEXT);
-        gfx_draw_text_clipped((float)(cx + 38), (float)res_y + (30.0f - 13.0f * fscale) * 0.5f,
-                              (float)(content_w - 44), sub, 13.0f, TH_TEXT);
-        res_y += 34;
-        res_h -= 34;
+        ui_draw_ds3_glyph(DS3_GLYPH_CIRCLE, (float)cx, (float)res_y, 32.0f, 32.0f, TH_TEXT);
+        gfx_draw_text_clipped((float)(cx + 40), (float)res_y + (32.0f - gfx_get_text_height(UI_FONT_CAPTION)) * 0.5f,
+                              (float)(content_w - 48), sub, UI_FONT_CAPTION, TH_TEXT);
+        res_y += 38;
+        res_h -= 38;
 
         if (s_count == 0) {
-            gfx_draw_rect(cx, res_y, content_w, 60, TH_SURFACE);
-            gfx_draw_rect_outline(cx, res_y, content_w, 60, TH_BORDER, 1.0f);
-            gfx_draw_text(cx + 24, res_y + 22, ui_tr(STR_SEARCH_NO_ALBUM_TRACKS), 13.0f, TH_TEXT_DIM);
+            gfx_draw_rect(cx, res_y, content_w, 72, TH_SURFACE);
+            gfx_draw_rect_outline(cx, res_y, content_w, 72, TH_BORDER, 1.0f);
+            gfx_draw_text((float)(cx + 24), (float)(res_y + 24), ui_tr(STR_SEARCH_NO_ALBUM_TRACKS), UI_FONT_CAPTION, TH_TEXT_DIM);
         } else {
-            int row_h = 46;
-            int visible = res_h / row_h;
-            if (visible < 1) visible = 1;
-            int start = 0;
-            if (s_cursor >= visible) start = s_cursor - visible + 1;
-            if (start + visible > s_count) start = s_count - visible;
-            if (start < 0) start = 0;
+            float row_h = 74.0f;
+            float scroll_y = 0.0f, focus_y = 0.0f;
+            ui_smooth_list_step(&s_search_list, s_cursor, s_count, row_h, (float)res_h, dt, &scroll_y, &focus_y);
+            gfx_push_clip_rect((float)cx, (float)res_y, (float)content_w, (float)res_h);
 
-            for (int i = 0; i < visible && (start + i) < s_count; i++) {
-                int idx = start + i;
-                TrackMetadata *t = &s_results[idx];
+            for (int i = 0; i < s_count; i++) {
+                float ry = (float)res_y + (float)i * row_h - scroll_y;
+                if (ry + row_h < (float)res_y || ry > (float)(res_y + res_h)) continue;
+                bool is_playing = (g_app_state.has_current_track && strcmp(s_results[i].id, g_app_state.current_track.id) == 0);
+                gfx_draw_rect((float)cx, ry, (float)content_w, row_h - 4.0f, TH_SURFACE);
+                if (is_playing) gfx_draw_rect((float)cx, ry, 5.0f, row_h - 4.0f, TH_ACCENT);
+                gfx_draw_rect((float)cx, ry + row_h - 5.0f, (float)content_w, 1.0f, TH_BORDER);
+            }
+            if (s_focus_in_results && g_app_state.focus_zone == ZONE_MAIN_CONTENT) {
+                float fy_draw = (float)res_y + focus_y;
+                gfx_draw_rect((float)cx, fy_draw, (float)content_w, row_h - 4.0f, TH_SURFACE_FOCUS);
+                gfx_draw_rect_outline((float)cx, fy_draw, (float)content_w, row_h - 4.0f, TH_BORDER_LT, 2.0f);
+                gfx_draw_rect((float)cx, fy_draw, 6.0f, row_h - 4.0f, TH_ACCENT_LT);
+            }
+            for (int i = 0; i < s_count; i++) {
+                float ry = (float)res_y + (float)i * row_h - scroll_y;
+                if (ry + row_h < (float)res_y || ry > (float)(res_y + res_h)) continue;
+                TrackMetadata *t = &s_results[i];
                 UiComponentState st = UI_COMPONENT_STATE_DEFAULT;
-                if (s_focus_in_results && idx == s_cursor) st = UI_COMPONENT_STATE_FOCUSED;
+                if (s_focus_in_results && i == s_cursor) st = (UiComponentState)(st | UI_COMPONENT_STATE_FOCUSED);
                 if (g_app_state.has_current_track && strcmp(t->id, g_app_state.current_track.id) == 0)
-                    st = UI_COMPONENT_STATE_PLAYING;
+                    st = (UiComponentState)(st | UI_COMPONENT_STATE_PLAYING);
 
                 AppTrack at;
                 memset(&at, 0, sizeof(at));
-                strncpy(at.id, t->id, sizeof(at.id)-1);
-                if (s_result_failed[idx]) {
-                    snprintf(at.title, sizeof(at.title), "%.118s [404]", t->title);
-                } else {
-                    strncpy(at.title, t->title, sizeof(at.title)-1);
-                }
-                strncpy(at.artist, t->artist, sizeof(at.artist)-1);
-                strncpy(at.album, t->album, sizeof(at.album)-1);
-                strncpy(at.cover_url, t->cover_url, sizeof(at.cover_url)-1);
+                strncpy(at.id, t->id, sizeof(at.id) - 1);
+                if (s_result_failed[i]) snprintf(at.title, sizeof(at.title), "%.118s [404]", t->title);
+                else strncpy(at.title, t->title, sizeof(at.title) - 1);
+                strncpy(at.artist, t->artist, sizeof(at.artist) - 1);
+                strncpy(at.album, t->album, sizeof(at.album) - 1);
+                strncpy(at.cover_url, t->cover_url, sizeof(at.cover_url) - 1);
                 at.duration_sec = t->duration_sec;
-                track_row_render((float)cx, (float)(res_y + i * row_h), (float)content_w, (float)row_h, (uint32_t)(idx + 1), &at, st);
+                track_row_render_ex((float)cx, ry, (float)content_w, row_h, (uint32_t)(i + 1), &at, st, false, s_search_elapsed);
             }
+            gfx_pop_clip_rect();
         }
-    } else if (g_app_state.active_top_tab == TAB_ALBUMS) {
-        if (s_album_count == 0) {
-            gfx_draw_rect(cx, res_y, content_w, 60, TH_SURFACE);
-            gfx_draw_rect_outline(cx, res_y, content_w, 60, TH_BORDER, 1.0f);
-            gfx_draw_text(cx + 24, res_y + 22, ui_tr(STR_SEARCH_NO_ALBUMS), 13.0f, TH_TEXT_DIM);
+    } else if (g_app_state.active_top_tab == TAB_ALBUMS ||
+               g_app_state.active_top_tab == TAB_ARTISTS ||
+               g_app_state.active_top_tab == TAB_PLAYLISTS) {
+        int list_count = (g_app_state.active_top_tab == TAB_ALBUMS) ? s_album_count :
+                         (g_app_state.active_top_tab == TAB_ARTISTS) ? s_artist_count : s_playlist_count;
+        UiStringId empty_id = (g_app_state.active_top_tab == TAB_ALBUMS) ? STR_SEARCH_NO_ALBUMS :
+                              (g_app_state.active_top_tab == TAB_ARTISTS) ? STR_SEARCH_NO_ARTISTS : STR_SEARCH_NO_PLAYLISTS;
+        if (list_count == 0) {
+            gfx_draw_rect(cx, res_y, content_w, 72, TH_SURFACE);
+            gfx_draw_rect_outline(cx, res_y, content_w, 72, TH_BORDER, 1.0f);
+            gfx_draw_text((float)(cx + 24), (float)(res_y + 24), ui_tr(empty_id), UI_FONT_CAPTION, TH_TEXT_DIM);
         } else {
-            int row_h = 42;
-            int visible = res_h / row_h;
-            if (visible < 1) visible = 1;
-            int start = 0;
-            if (s_cursor >= visible) start = s_cursor - visible + 1;
-            if (start + visible > s_album_count) start = s_album_count - visible;
-            if (start < 0) start = 0;
+            float row_h = 48.0f;
+            float scroll_y = 0.0f, focus_y = 0.0f;
+            ui_smooth_list_step(&s_search_list, s_cursor, list_count, row_h, (float)res_h, dt, &scroll_y, &focus_y);
+            gfx_push_clip_rect((float)cx, (float)res_y, (float)content_w, (float)res_h);
 
-            for (int i = 0; i < visible && (start + i) < s_album_count; i++) {
-                int idx = start + i;
-                AlbumMetadata *a = &s_albums[idx];
-                bool is_foc = (s_focus_in_results && idx == s_cursor);
-                uint32_t bg = is_foc ? TH_SURFACE_2 : TH_SURFACE;
-                gfx_draw_rect(cx, res_y + i*row_h, content_w, row_h - 2, bg);
-                if (is_foc) {
-                    gfx_draw_rect_outline(cx, res_y + i*row_h, content_w, row_h - 2, TH_BORDER_LT, 1.0f);
-                    gfx_draw_rect(cx, res_y + i*row_h, 4, row_h - 2, TH_TEXT);
-                } else {
-                    gfx_draw_rect(cx, res_y + i*row_h + row_h - 2, content_w, 1, TH_BORDER);
-                }
+            for (int i = 0; i < list_count; i++) {
+                float ry = (float)res_y + (float)i * row_h - scroll_y;
+                if (ry + row_h < (float)res_y || ry > (float)(res_y + res_h)) continue;
+                gfx_draw_rect((float)cx, ry, (float)content_w, row_h - 4.0f, TH_SURFACE);
+                gfx_draw_rect((float)cx, ry + row_h - 5.0f, (float)content_w, 1.0f, TH_BORDER);
+            }
+            if (s_focus_in_results && g_app_state.focus_zone == ZONE_MAIN_CONTENT) {
+                float fy_draw = (float)res_y + focus_y;
+                gfx_draw_rect((float)cx, fy_draw, (float)content_w, row_h - 4.0f, TH_SURFACE_FOCUS);
+                gfx_draw_rect_outline((float)cx, fy_draw, (float)content_w, row_h - 4.0f, TH_BORDER_LT, 2.0f);
+                gfx_draw_rect((float)cx, fy_draw, 6.0f, row_h - 4.0f, TH_ACCENT_LT);
+            }
+            float line_th = gfx_get_text_height(UI_FONT_CAPTION);
+            for (int i = 0; i < list_count; i++) {
+                float ry = (float)res_y + (float)i * row_h - scroll_y;
+                if (ry + row_h < (float)res_y || ry > (float)(res_y + res_h)) continue;
+                bool is_foc = (s_focus_in_results && i == s_cursor);
                 char line[320];
-                snprintf(line, sizeof(line), "%s - %s (%s)", a->title, a->artist, a->year);
-                gfx_draw_text_clipped(cx + 16, res_y + i*row_h + 11, (float)(content_w - 32), line, 13.0f, is_foc ? TH_TEXT : TH_TEXT_DIM);
-            }
-        }
-    } else if (g_app_state.active_top_tab == TAB_ARTISTS) {
-        if (s_artist_count == 0) {
-            gfx_draw_rect(cx, res_y, content_w, 60, TH_SURFACE);
-            gfx_draw_rect_outline(cx, res_y, content_w, 60, TH_BORDER, 1.0f);
-            gfx_draw_text(cx + 24, res_y + 22, ui_tr(STR_SEARCH_NO_ARTISTS), 13.0f, TH_TEXT_DIM);
-        } else {
-            int row_h = 42;
-            int visible = res_h / row_h;
-            if (visible < 1) visible = 1;
-            int start = 0;
-            if (s_cursor >= visible) start = s_cursor - visible + 1;
-            if (start + visible > s_artist_count) start = s_artist_count - visible;
-            if (start < 0) start = 0;
-
-            for (int i = 0; i < visible && (start + i) < s_artist_count; i++) {
-                int idx = start + i;
-                ArtistMetadata *a = &s_artists[idx];
-                bool is_foc = (s_focus_in_results && idx == s_cursor);
-                uint32_t bg = is_foc ? TH_SURFACE_2 : TH_SURFACE;
-                gfx_draw_rect(cx, res_y + i*row_h, content_w, row_h - 2, bg);
-                if (is_foc) {
-                    gfx_draw_rect_outline(cx, res_y + i*row_h, content_w, row_h - 2, TH_BORDER_LT, 1.0f);
-                    gfx_draw_rect(cx, res_y + i*row_h, 4, row_h - 2, TH_TEXT);
+                if (g_app_state.active_top_tab == TAB_ALBUMS) {
+                    AlbumMetadata *a = &s_albums[i];
+                    snprintf(line, sizeof(line), "%s  -  %s (%s)", a->title, a->artist, a->year);
+                } else if (g_app_state.active_top_tab == TAB_ARTISTS) {
+                    snprintf(line, sizeof(line), "%s", s_artists[i].name);
                 } else {
-                    gfx_draw_rect(cx, res_y + i*row_h + row_h - 2, content_w, 1, TH_BORDER);
+                    PlaylistMetadata *p = &s_playlists[i];
+                    snprintf(line, sizeof(line), ui_tr(STR_SEARCH_PLAYLIST_TRACKS_FMT), p->title, p->track_count);
                 }
-                gfx_draw_text_clipped(cx + 16, res_y + i*row_h + 11, (float)(content_w - 32), a->name, 13.0f, is_foc ? TH_TEXT : TH_TEXT_DIM);
+                gfx_draw_text_clipped((float)(cx + 20), ry + (row_h - 4.0f - line_th) * 0.5f,
+                                      (float)(content_w - 40), line, UI_FONT_CAPTION, is_foc ? TH_TEXT : TH_TEXT_DIM);
             }
-        }
-    } else if (g_app_state.active_top_tab == TAB_PLAYLISTS) {
-        if (s_playlist_count == 0) {
-            gfx_draw_rect(cx, res_y, content_w, 60, TH_SURFACE);
-            gfx_draw_rect_outline(cx, res_y, content_w, 60, TH_BORDER, 1.0f);
-            gfx_draw_text(cx + 24, res_y + 22, ui_tr(STR_SEARCH_NO_PLAYLISTS), 13.0f, TH_TEXT_DIM);
-        } else {
-            int row_h = 42;
-            int visible = res_h / row_h;
-            if (visible < 1) visible = 1;
-            int start = 0;
-            if (s_cursor >= visible) start = s_cursor - visible + 1;
-            if (start + visible > s_playlist_count) start = s_playlist_count - visible;
-            if (start < 0) start = 0;
-
-            for (int i = 0; i < visible && (start + i) < s_playlist_count; i++) {
-                int idx = start + i;
-                PlaylistMetadata *p = &s_playlists[idx];
-                bool is_foc = (s_focus_in_results && idx == s_cursor);
-                uint32_t bg = is_foc ? TH_SURFACE_2 : TH_SURFACE;
-                gfx_draw_rect(cx, res_y + i*row_h, content_w, row_h - 2, bg);
-                if (is_foc) {
-                    gfx_draw_rect_outline(cx, res_y + i*row_h, content_w, row_h - 2, TH_BORDER_LT, 1.0f);
-                    gfx_draw_rect(cx, res_y + i*row_h, 4, row_h - 2, TH_TEXT);
-                } else {
-                    gfx_draw_rect(cx, res_y + i*row_h + row_h - 2, content_w, 1, TH_BORDER);
-                }
-                char line[256];
-                snprintf(line, sizeof(line), ui_tr(STR_SEARCH_PLAYLIST_TRACKS_FMT), p->title, p->track_count);
-                gfx_draw_text_clipped(cx + 16, res_y + i*row_h + 11, (float)(content_w - 32), line, 13.0f, is_foc ? TH_TEXT : TH_TEXT_DIM);
-            }
+            gfx_pop_clip_rect();
         }
     } else {
         /* TAB_ALL / TAB_TRACKS */
         if (s_count == 0) {
-            gfx_draw_rect(cx, res_y, content_w, 70, TH_SURFACE);
-            gfx_draw_rect_outline(cx, res_y, content_w, 70, TH_BORDER, 1.0f);
+            gfx_draw_rect(cx, res_y, content_w, 90, TH_SURFACE);
+            gfx_draw_rect_outline(cx, res_y, content_w, 90, TH_BORDER, 1.0f);
             char no_res[256];
-            if (s_query[0]) {
-                snprintf(no_res, sizeof(no_res), ui_tr(STR_SEARCH_NO_RESULTS_FMT), s_query);
-            } else {
-                snprintf(no_res, sizeof(no_res), "%s", ui_tr(STR_SEARCH_PROMPT_START));
-            }
-            gfx_draw_text_clipped(cx + 24, res_y + 18, (float)(content_w - 48), no_res, 14.0f, TH_TEXT);
-            gfx_draw_text(cx + 24, res_y + 42, ui_tr(STR_SEARCH_SUB_EXPLORE), 12.0f, TH_TEXT_DIM);
+            if (s_query[0]) snprintf(no_res, sizeof(no_res), ui_tr(STR_SEARCH_NO_RESULTS_FMT), s_query);
+            else snprintf(no_res, sizeof(no_res), "%s", ui_tr(STR_SEARCH_PROMPT_START));
+            gfx_draw_text_clipped((float)(cx + 24), (float)(res_y + 18), (float)(content_w - 48), no_res, UI_FONT_BODY, TH_TEXT);
+            gfx_draw_text((float)(cx + 24), (float)(res_y + 52), ui_tr(STR_SEARCH_SUB_EXPLORE), UI_FONT_MICRO, TH_TEXT_DIM);
         } else {
-            int row_h = 46;
-            int visible = res_h / row_h;
-            if (visible < 1) visible = 1;
-            int start = 0;
-            if (s_cursor >= visible) start = s_cursor - visible + 1;
-            if (start + visible > s_count) start = s_count - visible;
-            if (start < 0) start = 0;
+            float row_h = 74.0f;
+            float scroll_y = 0.0f, focus_y = 0.0f;
+            ui_smooth_list_step(&s_search_list, s_cursor, s_count, row_h, (float)res_h, dt, &scroll_y, &focus_y);
+            gfx_push_clip_rect((float)cx, (float)res_y, (float)content_w, (float)res_h);
 
-            for (int i = 0; i < visible && (start + i) < s_count; i++) {
-                int idx = start + i;
-                TrackMetadata *t = &s_results[idx];
+            for (int i = 0; i < s_count; i++) {
+                float ry = (float)res_y + (float)i * row_h - scroll_y;
+                if (ry + row_h < (float)res_y || ry > (float)(res_y + res_h)) continue;
+                bool is_playing = (g_app_state.has_current_track && strcmp(s_results[i].id, g_app_state.current_track.id) == 0);
+                gfx_draw_rect((float)cx, ry, (float)content_w, row_h - 4.0f, TH_SURFACE);
+                if (is_playing) gfx_draw_rect((float)cx, ry, 5.0f, row_h - 4.0f, TH_ACCENT);
+                gfx_draw_rect((float)cx, ry + row_h - 5.0f, (float)content_w, 1.0f, TH_BORDER);
+            }
+            if (s_focus_in_results && g_app_state.focus_zone == ZONE_MAIN_CONTENT) {
+                float fy_draw = (float)res_y + focus_y;
+                gfx_draw_rect((float)cx, fy_draw, (float)content_w, row_h - 4.0f, TH_SURFACE_FOCUS);
+                gfx_draw_rect_outline((float)cx, fy_draw, (float)content_w, row_h - 4.0f, TH_BORDER_LT, 2.0f);
+                gfx_draw_rect((float)cx, fy_draw, 6.0f, row_h - 4.0f, TH_ACCENT_LT);
+            }
+            for (int i = 0; i < s_count; i++) {
+                float ry = (float)res_y + (float)i * row_h - scroll_y;
+                if (ry + row_h < (float)res_y || ry > (float)(res_y + res_h)) continue;
+                TrackMetadata *t = &s_results[i];
                 UiComponentState st = UI_COMPONENT_STATE_DEFAULT;
-                if (s_focus_in_results && idx == s_cursor) st = UI_COMPONENT_STATE_FOCUSED;
+                if (s_focus_in_results && i == s_cursor) st = (UiComponentState)(st | UI_COMPONENT_STATE_FOCUSED);
                 if (g_app_state.has_current_track && strcmp(t->id, g_app_state.current_track.id) == 0)
-                    st = UI_COMPONENT_STATE_PLAYING;
+                    st = (UiComponentState)(st | UI_COMPONENT_STATE_PLAYING);
 
                 AppTrack at;
                 memset(&at, 0, sizeof(at));
-                strncpy(at.id, t->id, sizeof(at.id)-1);
-                if (s_result_failed[idx]) {
-                    snprintf(at.title, sizeof(at.title), "%.118s [404]", t->title);
-                } else {
-                    strncpy(at.title, t->title, sizeof(at.title)-1);
-                }
-                strncpy(at.artist, t->artist, sizeof(at.artist)-1);
-                strncpy(at.album, t->album, sizeof(at.album)-1);
-                strncpy(at.cover_url, t->cover_url, sizeof(at.cover_url)-1);
+                strncpy(at.id, t->id, sizeof(at.id) - 1);
+                if (s_result_failed[i]) snprintf(at.title, sizeof(at.title), "%.118s [404]", t->title);
+                else strncpy(at.title, t->title, sizeof(at.title) - 1);
+                strncpy(at.artist, t->artist, sizeof(at.artist) - 1);
+                strncpy(at.album, t->album, sizeof(at.album) - 1);
+                strncpy(at.cover_url, t->cover_url, sizeof(at.cover_url) - 1);
                 at.duration_sec = t->duration_sec;
-                track_row_render((float)cx, (float)(res_y + i * row_h), (float)content_w, (float)row_h, (uint32_t)(idx + 1), &at, st);
+                track_row_render_ex((float)cx, ry, (float)content_w, row_h, (uint32_t)(i + 1), &at, st, false, s_search_elapsed);
             }
+            gfx_pop_clip_rect();
         }
     }
 }
 
 void ui_search_handle_input(InputAction act) {
-    /* ── Comandos asignados a botones directos del mando (activos desde teclado o resultados) ── */
-    /* 1. START: Buscar */
-    if (act == ACT_START) {
-        do_search();
-        return;
-    }
-
-    /* 2. CUADRADO: Borrar carácter (Backspace) */
-    if (act == ACT_SQUARE) {
-        int len = (int)strlen(s_query);
-        if (len > 0) {
-            s_query[len - 1] = '\0';
+    /* ── Comandos asignados a botones directos del mando (solo activos en teclado) ── */
+    if (!s_focus_in_results) {
+        /* 1. START: Buscar */
+        if (act == ACT_START) {
+            do_search();
+            return;
         }
-        return;
-    }
 
-    /* 3. TRIÁNGULO: Insertar Espacio */
-    if (act == ACT_TRIANGLE) {
-        int len = (int)strlen(s_query);
-        if (len < 127) {
-            s_query[len] = ' ';
-            s_query[len + 1] = '\0';
+        /* 2. CUADRADO: Borrar carácter (Backspace) */
+        if (act == ACT_SQUARE) {
+            int len = (int)strlen(s_query);
+            if (len > 0) {
+                s_query[len - 1] = '\0';
+            }
+            return;
         }
-        return;
-    }
 
-    /* 4. SELECT: Limpiar texto de búsqueda */
-    if (act == ACT_SELECT) {
-        s_query[0] = '\0';
-        return;
+        /* 3. TRIÁNGULO: Insertar Espacio */
+        if (act == ACT_TRIANGLE) {
+            int len = (int)strlen(s_query);
+            if (len < 127) {
+                s_query[len] = ' ';
+                s_query[len + 1] = '\0';
+            }
+            return;
+        }
+
+        /* 4. SELECT: Limpiar texto de búsqueda */
+        if (act == ACT_SELECT) {
+            s_query[0] = '\0';
+            return;
+        }
     }
 
     int active_count = get_active_results_count();

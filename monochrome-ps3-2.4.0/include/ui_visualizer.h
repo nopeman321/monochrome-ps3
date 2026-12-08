@@ -10,6 +10,7 @@ typedef InputAction Action;
 #endif
 
 void ui_visualizer_init(void);
+void ui_visualizer_shutdown(void);
 void ui_visualizer_render(void);
 bool ui_visualizer_handle_input(Action act);
 bool ui_visualizer_is_fullscreen(void);

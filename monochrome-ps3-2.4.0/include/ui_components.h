@@ -43,6 +43,7 @@ typedef enum {
 } Ds3GlyphId;
 
 void ui_draw_ds3_glyph(Ds3GlyphId glyph, float x, float y, float w, float h, uint32_t tint);
+void ui_components_shutdown(void);
 float ui_draw_glyph_hint(Ds3GlyphId glyph, float x, float y, float glyph_sz,
                          const char *label, float font_sz, uint32_t glyph_tint, uint32_t text_tint);
 
@@ -57,5 +58,8 @@ void album_card_render(float x, float y, float w, float h,
 void track_row_render(float x, float y, float w, float h,
                       uint32_t index, const AppTrack *track,
                       UiComponentState state);
+void track_row_render_ex(float x, float y, float w, float h,
+                         uint32_t index, const AppTrack *track,
+                         UiComponentState state, bool draw_bg, float elapsed_sec);
 
 #endif /* UI_COMPONENTS_H */

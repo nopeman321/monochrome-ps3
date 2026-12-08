@@ -12,6 +12,7 @@ void audio_engine_play(int track_index);
 void audio_engine_pause(void);
 void audio_engine_resume(void);
 bool audio_engine_is_playing(void);
+bool audio_engine_consume_finished(void);
 
 void  audio_engine_set_volume(float vol);
 float audio_engine_get_volume(void);

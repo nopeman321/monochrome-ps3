@@ -48,7 +48,7 @@ void app_state_init(void)
     g_app_state.active_section   = SEC_HOME;
     g_app_state.active_top_tab   = TAB_ALL;
     g_app_state.focus_zone       = ZONE_MAIN_CONTENT;
-    g_app_state.left_rail_expanded = true;
+    g_app_state.left_rail_expanded = false;
     g_app_state.right_drawer_open  = false;
     g_app_state.visualizer_fullscreen = false;
 
@@ -78,7 +78,7 @@ void app_state_init(void)
     g_app_state.bg_theme         = BG_THEME_FRACTURE_HUD;
     g_app_state.visualizer_mode  = VIZ_SPECTRUM_BARS;
     g_app_state.accent_color_idx = 0; /* Blanco Puro */
-    g_app_state.font_size_idx    = 1; /* Normal (1.00x) */
+    g_app_state.font_size_idx    = 2; /* Normal (1.00x) */
     g_app_state.overscan_x       = 0;
     g_app_state.overscan_y       = 0;
     g_app_state.overscan_scale   = 1.0f;
@@ -128,7 +128,9 @@ bool app_state_load_config(void)
             int l = atoi(val);
             g_app_state.language = (l < 0 || l >= LANG_COUNT) ? LANG_ES : (AppLanguage)l;
         } else if (strcmp(key, "cover_mode") == 0) {
-            g_app_state.cover_mode = COVER_MODE_ORIGINAL;
+            int cm = atoi(val);
+            g_app_state.cover_mode = (cm >= 0 && cm <= 1)
+                ? (CoverArtMode)cm : COVER_MODE_ORIGINAL;
         } else if (strcmp(key, "bg_theme") == 0) {
             int t = atoi(val);
             g_app_state.bg_theme = (t < 0 || t >= BG_THEME_COUNT)
@@ -163,7 +165,8 @@ bool app_state_load_config(void)
 
 bool app_state_save_config(void)
 {
-    FILE *f = fopen(CONFIG_PATH, "w");
+    const char *tmp_path = CONFIG_PATH ".tmp";
+    FILE *f = fopen(tmp_path, "w");
     if (!f)
         return false;
 
@@ -179,7 +182,12 @@ bool app_state_save_config(void)
     fprintf(f, "overscan_scale=%.3f\n", g_app_state.overscan_scale);
     fprintf(f, "http_timeout_ms=%u\n", g_app_state.http_timeout_ms);
 
+    fflush(f);
     fclose(f);
+    remove(CONFIG_PATH);
+    if (rename(tmp_path, CONFIG_PATH) != 0) {
+        return false;
+    }
     return true;
 }
 
@@ -235,10 +243,12 @@ bool app_state_queue_next(AppTrack *out)
     if (g_app_state.repeat_mode != REPEAT_ONE) {
         g_app_state.queue_index++;
         if (g_app_state.queue_index >= g_app_state.queue_count) {
-            if (g_app_state.repeat_mode == REPEAT_ALL)
+            if (g_app_state.repeat_mode == REPEAT_ALL) {
                 g_app_state.queue_index = 0;
-            else
+            } else {
                 g_app_state.queue_index = g_app_state.queue_count - 1;
+                return false;
+            }
         }
     }
 

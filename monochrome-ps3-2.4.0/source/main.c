@@ -119,10 +119,17 @@ int main(int argc, const char *argv[])
             break;
         }
 
-        /* 1. Poll input actions */
+        /* 1. Keep flipping RSX while XMB overlay is open so VSH can composite
+         *    and display the In-Game XMB, while pausing UI rendering & input. */
+        if (platform_is_overlay_open()) {
+            platform_flip();
+            continue;
+        }
+
+        /* 2. Poll input actions */
         InputAction act = platform_poll_input();
         
-        /* 2. Process UI State Machine */
+        /* 3. Process UI State Machine */
         AppState next_state = ui_handle_input(state, act);
         if (next_state != state) {
             platform_log("[NAV] Transicion de pantalla: %s -> %s",
@@ -136,7 +143,8 @@ int main(int argc, const char *argv[])
             break;
         }
 
-        /* 3. Wait for hardware VSync flip, then render and flip */
+        /* 4. Upload at most 1 decoded cover texture to RSX VRAM, then render & flip */
+        cover_art_process_uploads();
         platform_prepare_frame();
         ui_render(state, frame);
         platform_flip();
@@ -167,6 +175,7 @@ int main(int argc, const char *argv[])
     audio_engine_shutdown();
     cover_art_shutdown();
     http_net_shutdown();
+    ui_shutdown();
     platform_log("[EXIT] Saliendo limpiamente al XMB via sysProcessExit(0)...");
     platform_shutdown();
     net_hal_shutdown();

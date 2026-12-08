@@ -37,6 +37,8 @@ static void sysutil_event_callback(u64 status, u64 param, void *usrdata)
         case SYSUTIL_EXIT_GAME:
             platform_log("[SYSUTIL] SYSUTIL_EXIT_GAME recibido (0x%llx) -> Salida al XMB solicitada por VSH", (unsigned long long)status);
             s_platform_exit_requested = true;
+            s_platform_overlay_open = false;
+            net_hal_set_menu_paused(false);
             break;
         case SYSUTIL_MENU_OPEN:
             platform_log("[SYSUTIL] SYSUTIL_MENU_OPEN recibido -> Overlay XMB abierto");
@@ -86,11 +88,30 @@ void platform_log(const char *fmt, ...)
     net_hal_log("PLAT", "%s", buf);
 }
 
+static inline uint64_t read_cell_tb(void)
+{
+    uint64_t tb;
+    __asm__ volatile(
+        "1:\n\t"
+        "mftb %0\n\t"
+        "cmpwi 7, %0, 0\n\t"
+        "beq- 7, 1b\n\t"
+        : "=r"(tb) :: "cr7"
+    );
+    return tb;
+}
+
+uint64_t platform_get_monotonic_usec(void)
+{
+    uint64_t tb = read_cell_tb();
+    uint64_t sec = tb / 79800000ULL;
+    uint64_t rem = tb % 79800000ULL;
+    return sec * 1000000ULL + (rem * 1000000ULL) / 79800000ULL;
+}
+
 uint64_t platform_get_time_usec(void)
 {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
+    return platform_get_monotonic_usec();
 }
 
 /* ── Inicialización / apagado (delega vídeo a gfx_tiny3d) ──────── */
@@ -148,21 +169,46 @@ void platform_flip(void)
 /* ── Input ─────────────────────────────────────────────────────── */
 
 static uint16_t s_old_buttons = 0;
-static uint8_t  s_l2_hold = 0;
-static uint8_t  s_r2_hold = 0;
+static uint16_t s_hold_mask = 0;
+static uint64_t s_hold_start_us = 0;
+static uint64_t s_hold_last_rep_us = 0;
+
+#define INPUT_DAS_US 220000ULL
+#define INPUT_ARR_US  55000ULL
 
 InputAction platform_poll_input(void)
 {
+    static InputAction s_act_queue[16];
+    static int s_act_q_head = 0;
+    static int s_act_q_tail = 0;
+
     if (s_platform_overlay_open) {
+        s_old_buttons = 0;
+        s_hold_mask = 0;
+        s_act_q_head = 0;
+        s_act_q_tail = 0;
         return ACT_NONE;
     }
 
     padInfo padinfo;
     padData paddata;
+    memset(&padinfo, 0, sizeof(padinfo));
+    memset(&paddata, 0, sizeof(paddata));
 
-    ioPadGetInfo(&padinfo);
+    if (s_act_q_head != s_act_q_tail) {
+        InputAction a = s_act_queue[s_act_q_head];
+        s_act_q_head = (s_act_q_head + 1) & 15;
+        return a;
+    }
+
+    if (ioPadGetInfo(&padinfo) != 0) {
+        return ACT_NONE;
+    }
+
+    bool any_connected = false;
     for (int i = 0; i < MAX_PADS; i++) {
         if (padinfo.status[i]) {
+            any_connected = true;
             if (ioPadGetData(i, &paddata) == 0 && paddata.len > 0) {
                 uint16_t cur = 0;
                 if (paddata.BTN_LEFT)     cur |= (1 << 0);
@@ -183,40 +229,74 @@ InputAction platform_poll_input(void)
                 uint16_t pressed = cur & ~s_old_buttons;
                 s_old_buttons = cur;
 
-                if (pressed & (1 << 2))  return ACT_UP;
-                if (pressed & (1 << 3))  return ACT_DOWN;
-                if (pressed & (1 << 0))  return ACT_LEFT;
-                if (pressed & (1 << 1))  return ACT_RIGHT;
-                if (pressed & (1 << 4))  return ACT_CROSS;
-                if (pressed & (1 << 5))  return ACT_CIRCLE;
-                if (pressed & (1 << 6))  return ACT_SQUARE;
-                if (pressed & (1 << 7))  return ACT_TRIANGLE;
-                if (pressed & (1 << 10)) return ACT_L1;
-                if (pressed & (1 << 11)) return ACT_R1;
-                if (pressed & (1 << 12)) { s_l2_hold = 1; return ACT_L2; }
-                if (pressed & (1 << 13)) { s_r2_hold = 1; return ACT_R2; }
+                if (pressed != 0) {
+                    uint64_t now = platform_get_time_usec();
+                    static const struct { uint16_t bit; InputAction act; bool rep; } k_map[] = {
+                        { (1 << 2),  ACT_UP,       true  },
+                        { (1 << 3),  ACT_DOWN,     true  },
+                        { (1 << 0),  ACT_LEFT,     true  },
+                        { (1 << 1),  ACT_RIGHT,    true  },
+                        { (1 << 4),  ACT_CROSS,    false },
+                        { (1 << 5),  ACT_CIRCLE,   false },
+                        { (1 << 6),  ACT_SQUARE,   false },
+                        { (1 << 7),  ACT_TRIANGLE, false },
+                        { (1 << 10), ACT_L1,       false },
+                        { (1 << 11), ACT_R1,       false },
+                        { (1 << 12), ACT_L2,       true  },
+                        { (1 << 13), ACT_R2,       true  },
+                        { (1 << 9),  ACT_SELECT,   false },
+                        { (1 << 8),  ACT_START,    false },
+                    };
+                    for (size_t k = 0; k < sizeof(k_map) / sizeof(k_map[0]); k++) {
+                        if (pressed & k_map[k].bit) {
+                            if (k_map[k].rep) {
+                                s_hold_mask = k_map[k].bit;
+                                s_hold_start_us = now;
+                                s_hold_last_rep_us = now;
+                            }
+                            int next_tail = (s_act_q_tail + 1) & 15;
+                            if (next_tail != s_act_q_head) {
+                                s_act_queue[s_act_q_tail] = k_map[k].act;
+                                s_act_q_tail = next_tail;
+                            }
+                        }
+                    }
+                    if (s_act_q_head != s_act_q_tail) {
+                        InputAction a = s_act_queue[s_act_q_head];
+                        s_act_q_head = (s_act_q_head + 1) & 15;
+                        return a;
+                    }
+                }
 
-                /* Hold-to-scrub repeat for L2/R2 (works for both DS3 and OEM digital pads) */
-                if (cur & (1 << 12)) {
-                    if (s_l2_hold < 255) s_l2_hold++;
-                    if (s_l2_hold > 14 && (s_l2_hold % 5) == 0) return ACT_L2;
+                /* Time-based DAS/ARR auto-repeat for D-Pad and L2/R2 */
+                uint16_t rep_bits = cur & ((1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 12) | (1 << 13));
+                if (rep_bits & s_hold_mask) {
+                    uint64_t now = platform_get_time_usec();
+                    if (now >= s_hold_start_us && now >= s_hold_last_rep_us &&
+                        (now - s_hold_start_us) >= INPUT_DAS_US &&
+                        (now - s_hold_last_rep_us) >= INPUT_ARR_US) {
+                        s_hold_last_rep_us = now;
+                        if (s_hold_mask & (1 << 2))  return ACT_UP;
+                        if (s_hold_mask & (1 << 3))  return ACT_DOWN;
+                        if (s_hold_mask & (1 << 0))  return ACT_LEFT;
+                        if (s_hold_mask & (1 << 1))  return ACT_RIGHT;
+                        if (s_hold_mask & (1 << 12)) return ACT_L2;
+                        if (s_hold_mask & (1 << 13)) return ACT_R2;
+                    }
                 } else {
-                    s_l2_hold = 0;
+                    s_hold_mask = 0;
                 }
-                if (cur & (1 << 13)) {
-                    if (s_r2_hold < 255) s_r2_hold++;
-                    if (s_r2_hold > 14 && (s_r2_hold % 5) == 0) return ACT_R2;
-                } else {
-                    s_r2_hold = 0;
-                }
-                if (pressed & (1 << 9))  return ACT_SELECT;
-                if (pressed & (1 << 8))  return ACT_START;
 
                 return ACT_NONE;
             }
+            /* Pad connected but no new report this frame: preserve s_old_buttons & s_hold_mask */
+            continue;
         }
     }
-    s_old_buttons = 0;
+    if (!any_connected) {
+        s_old_buttons = 0;
+        s_hold_mask = 0;
+    }
     return ACT_NONE;
 }
 

@@ -1,0 +1,21 @@
+void main(
+    float2 inPos : POSITION,
+    float4 inCol : COLOR0,
+    float2 inUV  : TEXCOORD0,
+    uniform float4 uTransform,
+    uniform float4 uScreen,
+    out float4 outPos : POSITION,
+    out float4 outCol : COLOR0,
+    out float2 outUV  : TEXCOORD0
+)
+{
+    /* Virtual 1920x1080 -> native screen px with overscan, then to NDC [-1, 1] */
+    float px = uTransform.z + inPos.x * uTransform.x;
+    float py = uTransform.w + inPos.y * uTransform.y;
+    outPos.x = px * uScreen.x - 1.0;
+    outPos.y = 1.0 - py * uScreen.y;
+    outPos.z = 0.0;
+    outPos.w = 1.0;
+    outCol = inCol;
+    outUV  = inUV;
+}

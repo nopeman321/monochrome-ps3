@@ -105,3 +105,12 @@ Soak test 100 s: `[PERF] loops/s=44.7..47.2` estable, 69 muestras LPCM, **0 unde
   asumió ambos trabajos: auditoría estática y verificación runtime completadas a mano.
 - Histórico: auditor `nemotron-3.5-super-vl-free` → `evidence/AUDIT_REPORT.md`;
   gatekeeper `big-pickle` (el harness no permite fijar modelo en hijos).
+
+## Sesión 2026-11-28 (v2.4.12 — Auditoría Adversarial, Estabilidad XMB y 60 FPS)
+- **Auditoría adversarial paralela (3 subagentes):** ciclo de vida/salida XMB, pipeline RSX/PPU y animaciones UI.
+- **Correcciones aplicadas en `monochrome-ps3-2.4.0`:**
+  - `rsxutil.c` / `gfx_tiny3d.c` / `main.c`: pausa de renderizado durante `SYSUTIL_MENU_OPEN`, `waitFlip()` acotado con `sysUtilCheckCallback()`, teardown RSX completo (`waitRSXIdle` + `rsxFinish` + `freeBuffer`), barreras `eieio`/`lwsync`, atlas FreeType2 (`SCE-PS3-VR-R-LATIN.TTF` + fallback 8×8), `blit_rgba_fast` en punto fijo 16.16 y fondo pre-atenuado cacheado.
+  - `audio_engine.c`: handshake `s_dec_active` contra carrera de `memset` en `s_stream_ctx`, FFT radix-2 de 128 puntos real, resampler 44.1→48 kHz en punto fijo, I/O de caché en `/dev_hdd0` en slices abortables de 64 KB y auto-avance de cola.
+  - `net_hal.c` / `cover_art.c`: logger en anillo asíncrono de 64 KB (`mono_log`), rollback en `net_hal_init()`, eliminación de `memcpy` de 256 KB/frame en carátulas (`cover_art_process_uploads()`) y `HTTP/1.0`.
+  - `platform_psl1ght.c` / `ui_*.c`: DAS/ARR por microsegundos en D-Pad y L2/R2, LUTs en `ui_visualizer.c`, rail sin reflow y `START`/`L2`/`R2` activos en resultados de búsqueda.
+- **Build & Deploy:** `monochrome_ps3.pkg` (1,756,912 bytes) compilado en Docker `ghcr.io/altps3/ps3dev:latest`, validado 100% con `tools/verify_pkg.py` y desplegado en PS3 (`192.168.18.103`) vía webMAN MOD.

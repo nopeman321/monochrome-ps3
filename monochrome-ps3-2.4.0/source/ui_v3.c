@@ -16,7 +16,6 @@
 #include "ui_theme.h"
 #include "ui.h"
 #include "platform.h"
-#include "platform_gfx.h"
 #include "gfx_engine.h"
 #include "app_state.h"
 #include "http_client.h"
@@ -24,6 +23,7 @@
 #include "cover_art.h"
 #include "net_hal.h"
 #include "ui_shell.h"
+#include "ui_anim.h"
 #include "ui_player_dock.h"
 #include "ui_home.h"
 #include "ui_search.h"
@@ -53,6 +53,12 @@ void ui_init(void)
     platform_log("[UI V3] Shell inicializado (esperando enlace NetCtl para catalogo inicial)");
 }
 
+void ui_shutdown(void)
+{
+    ui_visualizer_shutdown();
+    ui_components_shutdown();
+}
+
 /* ── ui_render_splash ────────────────────────────────────────────── */
 void ui_render_splash(void)
 {
@@ -60,8 +66,15 @@ void ui_render_splash(void)
     uint64_t t_start = platform_get_time_usec();
     char footer[192];
     snprintf(footer, sizeof(footer), "%s  //  %s", APP_DISPLAY_VERSION, ui_tr(STR_SPLASH_PROMPT));
-    float fscale = gfx_get_font_scale();
-    float footer_x = ((float)sw - (float)ui_utf8_char_count(footer) * 12.0f * fscale) * 0.5f;
+
+    float title_sz = UI_FONT_HERO;
+    float sub_sz = 20.0f;
+    float foot_sz = UI_FONT_CAPTION;
+    const char *title_str = "MONOCHROME";
+    const char *sub_str = "PS3  //  LOSSLESS FLAC";
+
+    bool exiting_splash = false;
+    uint64_t t_exit = 0ULL;
 
     while (1) {
         sysUtilCheckCallback();
@@ -69,37 +82,67 @@ void ui_render_splash(void)
             s_exit_requested = true;
             break;
         }
+        if (platform_is_overlay_open()) {
+            platform_flip();
+            continue;
+        }
 
-        uint64_t elapsed = platform_get_time_usec() - t_start;
-        float t_norm = fminf(1.0f, (float)elapsed / 1200000.0f);
-        float inv_t = 1.0f - t_norm;
-        float fade = 1.0f - inv_t * inv_t * inv_t;
+        uint64_t now = platform_get_time_usec();
+        uint64_t elapsed = now - t_start;
+        float t_in = fminf(1.0f, (float)elapsed / 1100000.0f);
+        float ease = ui_ease_out_cubic(t_in);
+        float sub_ease = ui_ease_out_cubic(ui_clamp01(((float)elapsed - 220000.0f) / 750000.0f));
+
+        float exit_fade = 1.0f;
+        if (exiting_splash) {
+            float et = (float)(now - t_exit) / 220000.0f;
+            if (et >= 1.0f) break;
+            exit_fade = 1.0f - ui_ease_out_cubic(et);
+        }
+
+        float fade = ease * exit_fade;
         uint8_t a = (uint8_t)(fade * 255.0f);
-        float prompt_pulse = (elapsed > 1200000ULL)
-            ? (0.55f + 0.45f * sinf((float)(elapsed - 1200000ULL) / 400000.0f))
-            : fade;
-        uint8_t prompt_a = (uint8_t)(prompt_pulse * 255.0f);
+        uint8_t sub_a = (uint8_t)(sub_ease * exit_fade * 255.0f);
+        float prompt_pulse = (elapsed > 1100000ULL)
+            ? (0.60f + 0.40f * ui_sin_lut((float)(elapsed - 1100000ULL) / 380000.0f))
+            : sub_ease;
+        uint8_t prompt_a = (uint8_t)(prompt_pulse * exit_fade * 255.0f);
 
         gfx_set_background_dim(fade);
         platform_prepare_frame();
 
+        float title_w = (float)gfx_measure_text(title_str, title_sz);
+        float sub_w   = (float)gfx_measure_text(sub_str, sub_sz);
+        float foot_w  = (float)gfx_measure_text(footer, foot_sz);
+
+        float title_y = 408.0f + (1.0f - ease) * 18.0f;
+        float sub_y   = 508.0f + (1.0f - sub_ease) * 10.0f;
+
         /* Boxless centered splash over the active persisted background */
-        gfx_draw_text(((float)sw - 10.0f * 40.0f * fscale) * 0.5f, 430.0f,
-                      "MONOCHROME", 40.0f, th_color(0xFF, 0xFF, 0xFF, a));
-        gfx_draw_rect((float)((sw - 420) / 2), 492.0f, 420.0f, 1.0f,
-                      th_color(0x88, 0x88, 0x88, a));
-        float bar_w = 64.0f * fade;
-        gfx_draw_rect(((float)sw - bar_w) * 0.5f, 492.0f, bar_w, 2.0f,
-                      (TH_ACCENT_LT & 0x00FFFFFFu) | ((uint32_t)a << 24));
-        gfx_draw_text(((float)sw - 20.0f * 14.0f * fscale) * 0.5f, 514.0f,
-                      "PS3 // LOSSLESS FLAC", 14.0f, th_color(0x9A, 0x9A, 0x9A, a));
-        gfx_draw_text(footer_x, 940.0f,
-                      footer, 12.0f, th_color(0xC0, 0xC0, 0xC0, prompt_a));
+        gfx_draw_text(((float)sw - title_w) * 0.5f, title_y,
+                      title_str, title_sz, th_color(0xFF, 0xFF, 0xFF, a));
+
+        float line_w = 480.0f * ease;
+        gfx_draw_rect(((float)sw - line_w) * 0.5f, 482.0f, line_w, 1.0f,
+                      th_color(0x90, 0x96, 0xA4, a));
+        float bar_w = 88.0f * sub_ease;
+        gfx_draw_rect(((float)sw - bar_w) * 0.5f, 481.0f, bar_w, 3.0f,
+                      (TH_ACCENT_LT & 0x00FFFFFFu) | ((uint32_t)sub_a << 24));
+
+        gfx_draw_text(((float)sw - sub_w) * 0.5f, sub_y,
+                      sub_str, sub_sz, th_color(0xC2, 0xC6, 0xD0, sub_a));
+        gfx_draw_text(((float)sw - foot_w) * 0.5f, 926.0f,
+                      footer, foot_sz, th_color(0xD8, 0xDC, 0xE4, prompt_a));
 
         platform_flip();
 
-        InputAction act = platform_poll_input();
-        if (act != ACT_NONE) break;
+        if (!exiting_splash) {
+            InputAction act = platform_poll_input();
+            if (act != ACT_NONE) {
+                exiting_splash = true;
+                t_exit = now;
+            }
+        }
     }
 
     /* Always restore full background brightness before entering main UI */
@@ -232,6 +275,18 @@ void ui_render(AppState state, long frame)
         ui_search_start_initial("daft");
     }
 
+    /* Auto-advance queue when current track finishes */
+    if (audio_engine_consume_finished() && g_app_state.queue_count > 0 &&
+        (g_app_state.queue_index + 1 < g_app_state.queue_count || g_app_state.repeat_mode == REPEAT_ALL)) {
+        AppTrack next_trk;
+        if (app_state_queue_next(&next_trk)) {
+            audio_engine_play_track(next_trk.id, next_trk.title);
+            if (next_trk.cover_url[0]) {
+                cover_art_load(next_trk.cover_url, g_app_state.cover_mode);
+            }
+        }
+    }
+
     /* Si visualizador fullscreen activo, renderizar exclusivamente visualizador */
     if (g_app_state.visualizer_fullscreen) {
         ui_visualizer_render();
@@ -239,10 +294,11 @@ void ui_render(AppState state, long frame)
         /* Overlay de salida */
         if (s_exit_requested) {
             const char *exit_msg = ui_tr(STR_EXITING_XMB);
-            float ew = (float)ui_utf8_char_count(exit_msg) * 16.0f * gfx_get_font_scale();
+            float ew = (float)gfx_measure_text(exit_msg, UI_FONT_SUBTITLE);
+            float eh = gfx_get_text_height(UI_FONT_SUBTITLE);
             gfx_draw_rect(0, sh / 2 - 60, sw, 120, TH_ACTIVE_BG);
             gfx_draw_rect_outline(0, sh / 2 - 60, sw, 120, TH_BORDER_LT, 3);
-            gfx_draw_text(((float)sw - ew) * 0.5f, (float)(sh / 2 - 20), exit_msg, 16.0f, TH_ACTIVE_TEXT);
+            gfx_draw_text(((float)sw - ew) * 0.5f, (float)sh * 0.5f - eh * 0.5f, exit_msg, UI_FONT_SUBTITLE, TH_ACTIVE_TEXT);
         }
         return;
     }
@@ -265,10 +321,11 @@ void ui_render(AppState state, long frame)
     /* Overlay de salida */
     if (s_exit_requested) {
         const char *exit_msg = ui_tr(STR_EXITING_XMB);
-        float ew = (float)ui_utf8_char_count(exit_msg) * 16.0f * gfx_get_font_scale();
+        float ew = (float)gfx_measure_text(exit_msg, UI_FONT_SUBTITLE);
+        float eh = gfx_get_text_height(UI_FONT_SUBTITLE);
         gfx_draw_rect(0, sh / 2 - 60, sw, 120, TH_ACTIVE_BG);
         gfx_draw_rect_outline(0, sh / 2 - 60, sw, 120, TH_BORDER_LT, 3);
-        gfx_draw_text(((float)sw - ew) * 0.5f, (float)(sh / 2 - 20), exit_msg, 16.0f, TH_ACTIVE_TEXT);
+        gfx_draw_text(((float)sw - ew) * 0.5f, (float)sh * 0.5f - eh * 0.5f, exit_msg, UI_FONT_SUBTITLE, TH_ACTIVE_TEXT);
     }
 }
 

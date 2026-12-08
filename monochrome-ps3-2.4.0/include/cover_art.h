@@ -27,6 +27,7 @@ typedef struct {
 /* ── Inicialización y apagado ──────────────────────────────────── */
 void cover_art_init(void);
 void cover_art_shutdown(void);
+void cover_art_process_uploads(void);
 
 /* ── Carga y modo ──────────────────────────────────────────────── */
 bool cover_art_load(const char *url, CoverArtMode mode);

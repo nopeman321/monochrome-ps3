@@ -31,17 +31,20 @@ void gfx_draw_circle(float cx, float cy, float r, uint32_t rgba);
 /* ── Texturas y sprites ────────────────────────────────────────── */
 int  gfx_load_texture_png(const char *path, GfxTexture *out);
 int  gfx_upload_rgba_texture(const uint8_t *rgba, int w, int h, GfxTexture *out);
+void gfx_free_texture(GfxTexture *tex);
 void gfx_draw_sprite(const GfxTexture *tex, float x, float y, float w, float h,
                      float u0, float v0, float u1, float v1, uint32_t tint_rgba);
 void gfx_draw_9slice(const GfxTexture *tex, float x, float y, float w, float h,
                      float border_px, uint32_t tint_rgba);
 
-/* ── Texto (FreeType atlas) ────────────────────────────────────── */
-void gfx_set_font_scale(float scale);
+/* ── Texto (Atlas A8 anti-aliased) ───────────────────────────────── */
+void  gfx_set_font_scale(float scale);
 float gfx_get_font_scale(void);
-int  gfx_draw_text(float x, float y, const char *utf8, float size_px, uint32_t rgba);
-int  gfx_draw_text_clipped(float x, float y, float max_w, const char *utf8,
-                           float size_px, uint32_t rgba);
+int   gfx_draw_text(float x, float y, const char *utf8, float size_px, uint32_t rgba);
+int   gfx_draw_text_clipped(float x, float y, float max_w, const char *utf8,
+                            float size_px, uint32_t rgba);
+int   gfx_measure_text(const char *utf8, float size_px);
+float gfx_get_text_height(float size_px);
 
 /* ── Visualizador 3D wireframe ─────────────────────────────────── */
 void gfx_draw_wireframe_mesh(float cx, float cy, float scale,
@@ -52,6 +55,10 @@ void gfx_draw_wireframe_mesh(float cx, float cy, float scale,
 int  gfx_get_width(void);
 int  gfx_get_height(void);
 void gfx_set_overscan(int offset_x, int offset_y, float scale);
+void gfx_set_clip_rect(float x, float y, float w, float h);
+void gfx_clear_clip_rect(void);
+void gfx_push_clip_rect(float x, float y, float w, float h);
+void gfx_pop_clip_rect(void);
 int  gfx_set_background_theme(int theme_id);
 void gfx_set_background_dim(float brightness);
 int  gfx_decode_png_memory(const uint8_t *buf, size_t len,

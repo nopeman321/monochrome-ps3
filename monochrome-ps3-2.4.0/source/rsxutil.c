@@ -9,32 +9,45 @@
 #include <string.h>
 #include <unistd.h>
 #include <sysutil/video.h>
+#include <sysutil/sysutil.h>
 #include <rsx/gcm_sys.h>
 #include <rsx/rsx.h>
 #include <io/pad.h>
 #include <time.h>
-// (cairo not needed)
 #include <math.h>
 
 #include "rsxutil.h"
+#include "platform.h"
 
 #define GCM_LABEL_INDEX		255
 
-static void waitRSXIdle(gcmContextData *context);
-
+static u32 s_label_val = 1;
 static u32 color_pitch;
 
 void
 waitFlip ()
 {
-  while (gcmGetFlipStatus () != 0)
+  int waits = 0;
+  while (gcmGetFlipStatus () != 0) {
     usleep (200);  /* Sleep, to not stress the cpu. */
+    waits++;
+    if ((waits & 31) == 0) {
+      sysUtilCheckCallback();
+      if (platform_should_exit()) {
+        break;
+      }
+    }
+    if (waits > 1250) { /* ~250 ms safety bound */
+      break;
+    }
+  }
   gcmResetFlipStatus ();
 }
 
 int
 flip (gcmContextData *context, s32 buffer)
 {
+  __asm__ volatile("eieio" ::: "memory");
   if (gcmSetFlip (context, buffer) == 0) {
     rsxFlushBuffer (context);
     // Prevent the RSX from continuing until the flip has finished.
@@ -43,6 +56,16 @@ flip (gcmContextData *context, s32 buffer)
     return TRUE;
   }
   return FALSE;
+}
+
+void
+freeBuffer (rsxBuffer * buffer)
+{
+  if (buffer && buffer->ptr) {
+    rsxFree (buffer->ptr);
+    buffer->ptr = NULL;
+    buffer->offset = 0;
+  }
 }
 
 
@@ -157,29 +180,32 @@ initScreen (void *host_addr, u32 size)
 
 
 static void
-waitFinish(gcmContextData *context, u32 sLabelVal)
+waitFinish(gcmContextData *context, u32 labelVal)
 {
-  rsxSetWriteBackendLabel (context, GCM_LABEL_INDEX, sLabelVal);
+  rsxSetWriteBackendLabel (context, GCM_LABEL_INDEX, labelVal);
 
   rsxFlushBuffer (context);
 
-  while(*(vu32 *) gcmGetLabelAddress (GCM_LABEL_INDEX) != sLabelVal)
+  int waits = 0;
+  while(*(vu32 *) gcmGetLabelAddress (GCM_LABEL_INDEX) != labelVal) {
     usleep(30);
-
-  sLabelVal++;
+    if (++waits > 15000) break;
+  }
 }
 
-static void
+void
 waitRSXIdle(gcmContextData *context)
 {
-  u32 sLabelVal = 1;
+  u32 val = ++s_label_val;
+  if (val == 0) val = ++s_label_val;
 
-  rsxSetWriteBackendLabel (context, GCM_LABEL_INDEX, sLabelVal);
-  rsxSetWaitLabel (context, GCM_LABEL_INDEX, sLabelVal);
+  rsxSetWriteBackendLabel (context, GCM_LABEL_INDEX, val);
+  rsxSetWaitLabel (context, GCM_LABEL_INDEX, val);
 
-  sLabelVal++;
+  val = ++s_label_val;
+  if (val == 0) val = ++s_label_val;
 
-  waitFinish(context, sLabelVal);
+  waitFinish(context, val);
 }
 
 void

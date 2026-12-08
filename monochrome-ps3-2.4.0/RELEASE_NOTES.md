@@ -1,5 +1,53 @@
 # Monochrome PS3 — Release Notes
 
+## v2.5.0 — Tipografía Pixel-Art Legible, Alto Contraste y Animaciones Ultra-Fluidas
+
+**Title ID:** `MONO00024` · **Categoría XMB:** Música (`AM`) · **Formato:** Free NPDRM CEX PKG (`monochrome_ps3.pkg`) · **Destino:** PS3 (PS3HEN / CFW) y RPCS3
+
+### Novedades (`v2.4.x` → `v2.5.0`)
+
+1. **Fuente Pixel-Art 1-Bit de Alta Legibilidad (`tools/generate_font_atlas.py`, `include/ui_font_atlas.h`, `gfx_tiny3d.c`):**
+   - Nuevo atlas bitmap 1-bit puro de 199 glifos (`Consolas Bold`, `cap_h=10`, 3,778 bytes) sin desenfoque anti-aliasing, preservando la estética pixel-art con bordes nítidos.
+   - Escalado entero (`px_scale`) con sombreado pixelado de 1–2 px sobre texto luminoso, truncamiento automático con `...` en `gfx_draw_text_clipped`, medición exacta mediante `gfx_measure_text` / `gfx_get_text_height` y piso legible a 720p.
+   - Renderizado RLE por spans horizontales (`blit_glyph_1bit_span`) para máximo rendimiento en PPU.
+2. **Contraste, Jerarquía y Layout (`ui_theme.h`, `ui_*.c`):**
+   - Paleta de superficies reforzada (`TH_BAR_BG`, `TH_SURFACE`, `TH_SURFACE_2`, nuevo `TH_SURFACE_FOCUS`) y texto secundario más luminoso (`TH_TEXT_DIM`, `TH_TEXT_MUTED`).
+   - Recorte por pila (`gfx_push_clip_rect` / `gfx_pop_clip_rect`) para scroll continuo y desplazamiento horizontal (*marquee*) en títulos largos sin desbordes.
+   - Ajuste de alturas de fila, márgenes y espaciados medidos dinámicamente en Inicio, Biblioteca, Búsqueda, Ajustes, Dock y Cola.
+3. **Animaciones Rápidas y Suaves (`ui_anim.c`, `ui_shell.c`, `ui_home.c`, `ui_search.c`, `ui_settings.c`, `ui_queue.c`, `ui_visualizer.c`):**
+   - `ui_spring_step` con sub-stepping adaptativo (sin recorte a `0.033f`) y resortes de alta respuesta (`stiffness 760–1050`) en rail lateral, pestañas superiores, cursores flotantes de listas, teclado QWERTY, selector de color/slider y cajón de cola.
+   - Transiciones de sección/pestaña (`shell_get_transition_offset`), ecualizador de 16 bandas suavizado con caída de picos en Hero y Dock, fade-in de carátulas, entrada gradual del visualizador y corrección a 32 barras reales en `render_viz_bars`.
+
+---
+
+## v2.4.12 — Auditoría Adversarial, Aceleración XDR/RSX, FreeType2 y Estabilidad XMB
+
+**Title ID:** `MONO00024` · **Categoría XMB:** Música (`AM`) · **Formato:** Free NPDRM CEX PKG (`monochrome_ps3.pkg`) · **Destino:** PS3 (PS3HEN / CFW) y RPCS3
+
+### Resumen de Cambios Técnicos (`v2.4.11` → `v2.4.12`)
+
+1. **Estabilidad de Salida al XMB y Overlay (`rsxutil.c`, `gfx_tiny3d.c`, `main.c`, `ui_v3.c`):**
+   - Pausa limpia de renderizado y flips RSX mientras el overlay XMB (`SYSUTIL_MENU_OPEN`) está abierto, manteniendo bombeo continuo de `sysUtilCheckCallback()`.
+   - `waitFlip()` acotado (~250 ms máximo) con bombeo de `sysUtilCheckCallback()` y salida anticipada en `platform_should_exit()`.
+   - `gfx_shutdown()` ejecuta `waitFlip()`, `waitRSXIdle()` y `rsxFinish()`, liberando todos los buffers RSX (`freeBuffer` / `rsxFree`) y texturas antes de `sysProcessExit(0)`.
+   - `waitFinish()` usa un contador de etiquetas monótono (`s_label_val`) y `flip()` emite barrera PowerPC `eieio`.
+
+2. **Motor Gráfico, FreeType2 y Eliminación de Cuellos de Botella (`gfx_tiny3d.c`, `cover_art.c`, `Makefile`):**
+   - Caché de fondo pre-atenuado (`s_baked_bg_dim_xdr`) para evitar el bucle escalar sobre 2.07M píxeles por frame en el visualizador y splash.
+   - Reemplazo de `blit_rgba()` por `blit_rgba_fast()` con paso en punto fijo 16.16 (cero divisiones enteras por píxel) y ruta rápida sin tintado (`0xFFFFFFFF`).
+   - Atlas UTF-8 **FreeType2** (`SCE-PS3-VR-R-LATIN.TTF` como fuente principal con respaldo 8×8) con soporte completo de acentos y caracteres latinos (`áéíóúüñ¿¡ç`).
+   - Caché de carátulas (`cover_art.c`) con `cinfo.scale_denom` en `libjpeg`, redimensionamiento en punto fijo, `HTTP/1.0`, y subida en UI (`cover_art_process_uploads()`) eliminando los `memcpy` de 256–512 KB/frame.
+   - Eliminación de código muerto (`platform_gfx_bridge.c` / `platform_gfx.h`) y activación de `-maltivec` en `Makefile`.
+
+3. **Audio Engine, Red, Entrada y UI 60 FPS (`audio_engine.c`, `net_hal.c`, `platform_psl1ght.c`, `ui_*.c`):**
+   - Handshake `s_dec_active` entre `mono_dec` y `mono_net` para evitar `memset(&s_stream_ctx, 0, ...)` mientras `dr_flac` sigue decodificando; barreras `lwsync`/`isync` corregidas y validación de retornos en `audioInit`/`audioGetPortConfig`/`audioPortStart`.
+   - Caché en `/dev_hdd0` fragmentado en bloques de 64 KB abortables al salir al XMB.
+   - **FFT Radix-2 real de 128 puntos** con ventana Hann y bandas logarítmicas en `audio_engine_get_vis()`, resampler 44.1→48 kHz en punto fijo 16.16 (eliminando ~48,000 stalls LHS/s) y avance automático de cola (`audio_engine_consume_finished()`).
+   - Logger asíncrono en anillo de 64 KB (`mono_log` en `net_hal.c`) para no bloquear UI/callbacks con I/O síncrono en HDD, más rollback de módulos en `net_hal_init()`.
+   - Input DAS/ARR basado en microsegundos (`220 ms` / `55 ms`) para D-Pad y L2/R2 sin tragar `START`/`SELECT`, LUTs precomputados en `ui_visualizer.c`, y `shell_get_main_area()` fijo para evitar reflow al animar el rail.
+
+---
+
 ## v2.4.11 — Red PS3 Blindada, Pestañas Activas y Categoría Música en XMB
 
 **Title ID:** `MONO00024` · **Categoría XMB:** Música (`AM`) · **Formato:** Free NPDRM CEX PKG (`monochrome_ps3.pkg`) · **Destino:** PS3 (PS3HEN / CFW) y RPCS3

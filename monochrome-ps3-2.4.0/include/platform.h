@@ -31,9 +31,7 @@ void platform_flip(void);
 
 /* Logging y tiempo */
 void platform_log(const char *fmt, ...);
+uint64_t platform_get_monotonic_usec(void);
 uint64_t platform_get_time_usec(void);
-
-/* Las funciones de dibujo legacy viven en platform_gfx.h (bridge a Tiny3D) */
-#include "platform_gfx.h"
 
 #endif /* PLATFORM_PSL1GHT_H */

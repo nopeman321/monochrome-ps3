@@ -49,10 +49,18 @@ bool net_hal_is_menu_paused(void);
  * Returns 0 on success, -1 on failure (sets *out_h_errno if non-NULL). */
 int net_hal_resolve(const char *host, struct in_addr *out_ip, int *out_h_errno);
 
-/* Non-blocking TCP connect with select() in <=250ms slices checking abort_flag & link state.
+/* Non-blocking TCP connect with poll() in <=250ms slices checking abort_flag & link state.
  * Returns 0 on success (*out_sock set to valid fd), -1 on failure (*out_sock = -1, *out_errno set). */
 int net_hal_connect(const char *host, uint16_t port, int timeout_ms,
                     volatile bool *abort_flag, int *out_sock, int *out_errno);
+
+/* Non-blocking TCP + TLS 1.2 (BearSSL) connect with SNI and CA verification.
+ * Returns 0 on success (*out_sock set to valid fd), -1 on failure (*out_sock = -1, *out_errno set). */
+int net_hal_connect_tls(const char *host, uint16_t port, int timeout_ms,
+                        volatile bool *abort_flag, int *out_sock, int *out_errno);
+
+/* Close a socket opened via net_hal_connect or net_hal_connect_tls, freeing any TLS state. */
+void net_hal_close(int sock);
 
 /* Non-blocking send loop handling partial writes & select() slices.
  * Returns 0 when all len bytes are sent, -1 on error/timeout/abort (*out_errno set). */

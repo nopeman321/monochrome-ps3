@@ -13,6 +13,7 @@
 
 #define CB_SIZE		0x100000
 #define HOST_SIZE	(8*1024*1024)
+#define RSX_NUM_BUFFERS 3
 
 typedef struct
 {
@@ -32,6 +33,10 @@ void waitFlip (void);
 int flip (gcmContextData *context, s32 buffer);
 /* Create a buffer to draw into and assign it to @id. Returns NULL on error */
 int makeBuffer (rsxBuffer * buffer, u16 width, u16 height, int id);
+/* Free a buffer allocated with makeBuffer */
+void freeBuffer (rsxBuffer * buffer);
+/* Wait for RSX to become idle */
+void waitRSXIdle (gcmContextData *context);
 /* Get current screen resolution. returns TRUE on success */
 int getResolution (u16 *width, u16 *height);
 /* Initilize the RSX properly. Returns NULL on error */

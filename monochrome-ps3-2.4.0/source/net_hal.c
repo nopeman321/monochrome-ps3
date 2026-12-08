@@ -6,6 +6,7 @@
  */
 
 #include <ppu-lv2.h>
+#include <lv2/system.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -19,6 +20,7 @@
 
 #include <sysmodule/sysmodule.h>
 #include <sys/mutex.h>
+#include <sys/thread.h>
 #include <net/net.h>
 #include <net/netctl.h>
 #include <net/netdb.h>
@@ -27,7 +29,10 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
+#include "bearssl.h"
+#include "ca_trust_anchors.h"
 #include "net_hal.h"
+#include "platform.h"
 
 #ifndef ECANCELED
 #define ECANCELED EINTR
@@ -61,6 +66,24 @@ static sys_mutex_t s_dns_mutex;
 static bool        s_dns_mutex_inited = false;
 static sys_mutex_t s_log_mutex;
 static bool        s_log_mutex_inited = false;
+static sys_mutex_t s_tls_mutex;
+static bool        s_tls_mutex_inited = false;
+
+#define NET_HAL_MAX_TLS_SLOTS 6
+typedef struct {
+    bool                    in_use;
+    int                     sock;
+    br_ssl_client_context   sc;
+    br_x509_minimal_context xc;
+    br_sslio_context        ioc;
+    unsigned char           iobuf[BR_SSL_BUFSIZE_BIDI];
+    uint64_t                io_deadline_ms;
+    volatile bool          *io_abort_flag;
+    int                     last_io_errno;
+    bool                    tcp_eof;
+} NetTlsSlot;
+
+static NetTlsSlot s_tls_slots[NET_HAL_MAX_TLS_SLOTS];
 
 static int         s_init_refcount = 0;
 static bool        s_mod_net_loaded = false;
@@ -73,12 +96,17 @@ static uint64_t    s_last_poll_ms = 0;
 static NetHalTelemetry s_telemetry;
 static DnsCacheEntry   s_dns_cache[NET_HAL_DNS_CACHE_SZ];
 
-/* ── Unified buffered logger state ── */
-static FILE    *s_log_fp = NULL;
-static char     s_log_io_buf[4096];
-static size_t   s_log_bytes = 0;
-static uint32_t s_log_unflushed = 0;
-static uint64_t s_log_last_flush_ms = 0;
+/* ── Unified async ring logger state ── */
+#define LOG_RING_CAP (64u * 1024u)
+static char              s_log_ring[LOG_RING_CAP];
+static volatile uint32_t s_log_ring_w = 0;
+static volatile uint32_t s_log_ring_r = 0;
+static sys_ppu_thread_t  s_log_thread_id;
+static bool              s_log_thread_created = false;
+static volatile bool     s_log_thread_running = false;
+static FILE             *s_log_fp = NULL;
+static char              s_log_io_buf[4096];
+static size_t            s_log_bytes = 0;
 
 static void init_mutex(sys_mutex_t *m, bool *inited_flag)
 {
@@ -196,9 +224,7 @@ static int set_socket_nonblocking(int sock)
 
 uint64_t net_hal_time_ms(void)
 {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)tv.tv_usec / 1000ULL;
+    return platform_get_monotonic_usec() / 1000ULL;
 }
 
 /* ── Unified Logger ── */
@@ -237,6 +263,49 @@ static void open_log_if_needed_locked(void)
     }
 }
 
+static void flush_log_ring_to_disk(void)
+{
+    uint32_t w = s_log_ring_w;
+    __asm__ volatile("lwsync" ::: "memory");
+    uint32_t r = s_log_ring_r;
+    if (w == r) return;
+
+    open_log_if_needed_locked();
+    if (!s_log_fp) {
+        s_log_ring_r = w;
+        return;
+    }
+
+    while (r != w) {
+        uint32_t chunk = (w > r) ? (w - r) : (LOG_RING_CAP - r);
+        size_t written = fwrite(s_log_ring + r, 1, chunk, s_log_fp);
+        s_log_bytes += written;
+        r = (r + chunk) % LOG_RING_CAP;
+    }
+    __asm__ volatile("lwsync" ::: "memory");
+    s_log_ring_r = r;
+    fflush(s_log_fp);
+
+    if (s_log_bytes >= NET_HAL_LOG_MAX_BYTES) {
+        fclose(s_log_fp);
+        s_log_fp = NULL;
+        s_log_bytes = 0;
+        remove(NET_HAL_LOG_OLD_PATH);
+        rename(NET_HAL_LOG_PATH, NET_HAL_LOG_OLD_PATH);
+    }
+}
+
+static void log_writer_thread_func(void *arg)
+{
+    (void)arg;
+    while (s_log_thread_running) {
+        flush_log_ring_to_disk();
+        usleep(100000);
+    }
+    flush_log_ring_to_disk();
+    sysThreadExit(0);
+}
+
 void net_hal_log(const char *tag, const char *fmt, ...)
 {
     if (!fmt) return;
@@ -258,30 +327,24 @@ void net_hal_log(const char *tag, const char *fmt, ...)
         sysMutexLock(s_log_mutex, 0);
     }
 
-    open_log_if_needed_locked();
-    if (s_log_fp) {
-        size_t written = fwrite(line, 1, write_len, s_log_fp);
-        s_log_bytes += written;
-        s_log_unflushed++;
-
-        uint64_t now = net_hal_time_ms();
-        if (tag_needs_immediate_flush(safe_tag) ||
-            s_log_unflushed >= 16 ||
-            (now - s_log_last_flush_ms) >= 2000ULL) {
-            fflush(s_log_fp);
-            s_log_unflushed = 0;
-            s_log_last_flush_ms = now;
+    uint32_t w = s_log_ring_w;
+    uint32_t r = s_log_ring_r;
+    uint32_t used = (w >= r) ? (w - r) : (LOG_RING_CAP - (r - w));
+    uint32_t free_sp = (LOG_RING_CAP - 1u) - used;
+    if (write_len <= free_sp) {
+        uint32_t contig = LOG_RING_CAP - w;
+        if (write_len <= contig) {
+            memcpy(s_log_ring + w, line, write_len);
+        } else {
+            memcpy(s_log_ring + w, line, contig);
+            memcpy(s_log_ring, line + contig, write_len - contig);
         }
+        __asm__ volatile("lwsync" ::: "memory");
+        s_log_ring_w = (w + (uint32_t)write_len) % LOG_RING_CAP;
+    }
 
-        if (s_log_bytes >= NET_HAL_LOG_MAX_BYTES) {
-            fflush(s_log_fp);
-            fclose(s_log_fp);
-            s_log_fp = NULL;
-            s_log_bytes = 0;
-            s_log_unflushed = 0;
-            remove(NET_HAL_LOG_OLD_PATH);
-            rename(NET_HAL_LOG_PATH, NET_HAL_LOG_OLD_PATH);
-        }
+    if (tag_needs_immediate_flush(safe_tag)) {
+        flush_log_ring_to_disk();
     }
 
     if (s_log_mutex_inited) {
@@ -296,6 +359,7 @@ int net_hal_init(void)
     init_mutex(&s_log_mutex, &s_log_mutex_inited);
     init_mutex(&s_state_mutex, &s_state_mutex_inited);
     init_mutex(&s_dns_mutex, &s_dns_mutex_inited);
+    init_mutex(&s_tls_mutex, &s_tls_mutex_inited);
 
     if (s_state_mutex_inited) {
         sysMutexLock(s_state_mutex, 0);
@@ -341,6 +405,8 @@ int net_hal_init(void)
     if (rc < 0) {
         s_telemetry.state = NET_HAL_ERROR;
         s_telemetry.last_net_errno = rc;
+        if (s_mod_netctl_loaded) { sysModuleUnload(SYSMODULE_NETCTL); s_mod_netctl_loaded = false; }
+        if (s_mod_net_loaded) { sysModuleUnload(SYSMODULE_NET); s_mod_net_loaded = false; }
         if (s_state_mutex_inited) sysMutexUnlock(s_state_mutex);
         net_hal_log("NET_HAL ERR", "netInitialize() failed: %d", rc);
         return -1;
@@ -351,11 +417,25 @@ int net_hal_init(void)
     if (rc < 0) {
         s_telemetry.state = NET_HAL_ERROR;
         s_telemetry.last_net_errno = rc;
+        netDeinitialize();
+        s_net_inited = false;
+        if (s_mod_netctl_loaded) { sysModuleUnload(SYSMODULE_NETCTL); s_mod_netctl_loaded = false; }
+        if (s_mod_net_loaded) { sysModuleUnload(SYSMODULE_NET); s_mod_net_loaded = false; }
         if (s_state_mutex_inited) sysMutexUnlock(s_state_mutex);
         net_hal_log("NET_HAL ERR", "netCtlInit() failed: %d", rc);
         return -1;
     }
     s_netctl_inited = true;
+
+    if (!s_log_thread_created) {
+        s_log_thread_running = true;
+        if (sysThreadCreate(&s_log_thread_id, log_writer_thread_func, NULL, 1600,
+                            0x10000, THREAD_JOINABLE, "mono_log") == 0) {
+            s_log_thread_created = true;
+        } else {
+            s_log_thread_running = false;
+        }
+    }
 
     s_init_refcount = 1;
     NetHalState st = refresh_link_state_locked(true);
@@ -374,15 +454,12 @@ void net_hal_shutdown(void)
         sysMutexLock(s_state_mutex, 0);
     }
 
-    if (s_init_refcount <= 0) {
-        if (s_state_mutex_inited) sysMutexUnlock(s_state_mutex);
-        return;
-    }
-
-    s_init_refcount--;
     if (s_init_refcount > 0) {
-        if (s_state_mutex_inited) sysMutexUnlock(s_state_mutex);
-        return;
+        s_init_refcount--;
+        if (s_init_refcount > 0) {
+            if (s_state_mutex_inited) sysMutexUnlock(s_state_mutex);
+            return;
+        }
     }
 
     if (s_state_mutex_inited) {
@@ -408,6 +485,14 @@ void net_hal_shutdown(void)
         s_mod_net_loaded = false;
     }
 
+    if (s_log_thread_created) {
+        s_log_thread_running = false;
+        __asm__ volatile("lwsync" ::: "memory");
+        uint64_t exit_val = 0;
+        sysThreadJoin(s_log_thread_id, &exit_val);
+        s_log_thread_created = false;
+    }
+
     if (s_log_mutex_inited) {
         sysMutexLock(s_log_mutex, 0);
         if (s_log_fp) {
@@ -428,6 +513,14 @@ void net_hal_shutdown(void)
     if (s_state_mutex_inited) {
         s_state_mutex_inited = false;
         sysMutexDestroy(s_state_mutex);
+    }
+
+    if (s_tls_mutex_inited) {
+        sysMutexLock(s_tls_mutex, 0);
+        memset(s_tls_slots, 0, sizeof(s_tls_slots));
+        s_tls_mutex_inited = false;
+        sysMutexUnlock(s_tls_mutex);
+        sysMutexDestroy(s_tls_mutex);
     }
 }
 
@@ -566,7 +659,215 @@ int net_hal_resolve(const char *host, struct in_addr *out_ip, int *out_h_errno)
     return 0;
 }
 
-/* ── Non-blocking Socket Operations ── */
+/* ── Non-blocking Socket & BearSSL TLS Operations ── */
+
+static int raw_tcp_send_some(int sock, const void *buf, size_t len, uint64_t deadline_ms,
+                             volatile bool *abort_flag, int *out_errno)
+{
+    if (out_errno) *out_errno = 0;
+    if (len == 0) return 0;
+
+    for (;;) {
+        if (abort_flag && *abort_flag) {
+            if (out_errno) *out_errno = ECANCELED;
+            return -1;
+        }
+        if (!net_hal_is_connected()) {
+            if (out_errno) *out_errno = ENETDOWN;
+            return -1;
+        }
+
+        uint64_t now = net_hal_time_ms();
+        if (now >= deadline_ms) {
+            if (out_errno) *out_errno = ETIMEDOUT;
+            return -1;
+        }
+
+        uint64_t rem = deadline_ms - now;
+        int slice_ms = (rem > NET_HAL_SLICE_MS) ? NET_HAL_SLICE_MS : (int)rem;
+        if (slice_ms < 1) slice_ms = 1;
+
+        struct pollfd pfd;
+        pfd.fd = sock;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+
+        int sret = poll(&pfd, 1, slice_ms);
+        if (sret < 0) {
+            int err = read_net_errno();
+            if (err == EINTR) continue;
+            if (out_errno) *out_errno = err;
+            return -1;
+        }
+        if (sret == 0) {
+            continue;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            if (out_errno) *out_errno = EPIPE;
+            return -1;
+        }
+
+        ssize_t n = send(sock, buf, len, 0);
+        if (n > 0) {
+            return (int)n;
+        }
+        if (n == 0) {
+            if (out_errno) *out_errno = EPIPE;
+            return -1;
+        }
+        int err = read_net_errno();
+        if (err == EINTR || err == EAGAIN || err == EWOULDBLOCK) {
+            continue;
+        }
+        if (out_errno) *out_errno = err;
+        return -1;
+    }
+}
+
+static int raw_tcp_recv_some(int sock, void *buf, size_t len, uint64_t deadline_ms,
+                             volatile bool *abort_flag, int *out_errno)
+{
+    if (out_errno) *out_errno = 0;
+    if (len == 0) return 0;
+
+    for (;;) {
+        if (abort_flag && *abort_flag) {
+            if (out_errno) *out_errno = ECANCELED;
+            return -1;
+        }
+        if (!net_hal_is_connected()) {
+            if (out_errno) *out_errno = ENETDOWN;
+            return -1;
+        }
+
+        uint64_t now = net_hal_time_ms();
+        if (now >= deadline_ms) {
+            if (out_errno) *out_errno = ETIMEDOUT;
+            return -1;
+        }
+
+        uint64_t rem = deadline_ms - now;
+        int slice_ms = (rem > NET_HAL_SLICE_MS) ? NET_HAL_SLICE_MS : (int)rem;
+        if (slice_ms < 1) slice_ms = 1;
+
+        struct pollfd pfd;
+        pfd.fd = sock;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+
+        int sret = poll(&pfd, 1, slice_ms);
+        if (sret < 0) {
+            int err = read_net_errno();
+            if (err == EINTR) continue;
+            if (out_errno) *out_errno = err;
+            return -1;
+        }
+        if (sret == 0) {
+            continue;
+        }
+
+        for (;;) {
+            if (abort_flag && *abort_flag) {
+                if (out_errno) *out_errno = ECANCELED;
+                return -1;
+            }
+            ssize_t n = recv(sock, buf, len, 0);
+            if (n > 0) {
+                return (int)n;
+            }
+            if (n == 0) {
+                return 0;
+            }
+            int err = read_net_errno();
+            if (err == EINTR) {
+                continue;
+            }
+            if (err == EAGAIN || err == EWOULDBLOCK) {
+                break;
+            }
+            if (out_errno) *out_errno = err;
+            return -1;
+        }
+    }
+}
+
+static NetTlsSlot *tls_find_slot(int sock)
+{
+    if (sock < 0) return NULL;
+    if (s_tls_mutex_inited) sysMutexLock(s_tls_mutex, 0);
+    NetTlsSlot *found = NULL;
+    for (int i = 0; i < NET_HAL_MAX_TLS_SLOTS; i++) {
+        if (s_tls_slots[i].in_use && s_tls_slots[i].sock == sock) {
+            found = &s_tls_slots[i];
+            break;
+        }
+    }
+    if (s_tls_mutex_inited) sysMutexUnlock(s_tls_mutex);
+    return found;
+}
+
+static NetTlsSlot *tls_alloc_slot(int sock)
+{
+    if (sock < 0) return NULL;
+    if (s_tls_mutex_inited) sysMutexLock(s_tls_mutex, 0);
+    NetTlsSlot *alloc = NULL;
+    for (int i = 0; i < NET_HAL_MAX_TLS_SLOTS; i++) {
+        if (!s_tls_slots[i].in_use) {
+            memset(&s_tls_slots[i], 0, sizeof(s_tls_slots[i]));
+            s_tls_slots[i].in_use = true;
+            s_tls_slots[i].sock = sock;
+            alloc = &s_tls_slots[i];
+            break;
+        }
+    }
+    if (s_tls_mutex_inited) sysMutexUnlock(s_tls_mutex);
+    return alloc;
+}
+
+static void tls_free_slot(int sock)
+{
+    if (sock < 0) return;
+    if (s_tls_mutex_inited) sysMutexLock(s_tls_mutex, 0);
+    for (int i = 0; i < NET_HAL_MAX_TLS_SLOTS; i++) {
+        if (s_tls_slots[i].in_use && s_tls_slots[i].sock == sock) {
+            s_tls_slots[i].in_use = false;
+            s_tls_slots[i].sock = -1;
+            break;
+        }
+    }
+    if (s_tls_mutex_inited) sysMutexUnlock(s_tls_mutex);
+}
+
+static int tls_low_read(void *ctx, unsigned char *buf, size_t len)
+{
+    NetTlsSlot *slot = (NetTlsSlot *)ctx;
+    int err = 0;
+    int n = raw_tcp_recv_some(slot->sock, buf, len, slot->io_deadline_ms,
+                              slot->io_abort_flag, &err);
+    if (n > 0) {
+        return n;
+    }
+    if (n == 0) {
+        slot->tcp_eof = true;
+        slot->last_io_errno = 0;
+        return -1;
+    }
+    slot->last_io_errno = err;
+    return -1;
+}
+
+static int tls_low_write(void *ctx, const unsigned char *buf, size_t len)
+{
+    NetTlsSlot *slot = (NetTlsSlot *)ctx;
+    int err = 0;
+    int n = raw_tcp_send_some(slot->sock, buf, len, slot->io_deadline_ms,
+                              slot->io_abort_flag, &err);
+    if (n > 0) {
+        return n;
+    }
+    slot->last_io_errno = (err != 0) ? err : EPIPE;
+    return -1;
+}
 
 int net_hal_connect(const char *host, uint16_t port, int timeout_ms,
                     volatile bool *abort_flag, int *out_sock, int *out_errno)
@@ -699,6 +1000,79 @@ int net_hal_connect(const char *host, uint16_t port, int timeout_ms,
     return 0;
 }
 
+int net_hal_connect_tls(const char *host, uint16_t port, int timeout_ms,
+                        volatile bool *abort_flag, int *out_sock, int *out_errno)
+{
+    if (out_sock) *out_sock = -1;
+    if (out_errno) *out_errno = 0;
+
+    int sock = -1;
+    if (net_hal_connect(host, port, timeout_ms, abort_flag, &sock, out_errno) != 0 || sock < 0) {
+        return -1;
+    }
+
+    NetTlsSlot *slot = tls_alloc_slot(sock);
+    if (!slot) {
+        close(sock);
+        if (out_errno) *out_errno = ENOMEM;
+        net_hal_log("TLS ERR", "No free TLS slots for %s:%u", host, (unsigned)port);
+        return -1;
+    }
+
+    if (timeout_ms <= 0) timeout_ms = 10000;
+    slot->io_deadline_ms = net_hal_time_ms() + (uint64_t)timeout_ms;
+    slot->io_abort_flag = abort_flag;
+    slot->last_io_errno = 0;
+    slot->tcp_eof = false;
+
+    size_t ta_count = 0;
+    const br_x509_trust_anchor *tas = ca_get_trust_anchors(&ta_count);
+    br_ssl_client_init_full(&slot->sc, &slot->xc, tas, ta_count);
+
+    time_t now_sec = time(NULL);
+    if (now_sec < 1767225600L) {
+        now_sec = 1796680000L; /* Fallback if PS3 RTC is reset */
+    }
+    uint32_t days = (uint32_t)(now_sec / 86400L) + 719528u;
+    uint32_t secs = (uint32_t)(now_sec % 86400L);
+    br_x509_minimal_set_time(&slot->xc, days, secs);
+
+    uint8_t seed[32];
+    memset(seed, 0, sizeof(seed));
+    sysGetRandomNumber(seed, sizeof(seed));
+    uint64_t tb = platform_get_monotonic_usec();
+    for (size_t i = 0; i < 8; i++) {
+        seed[i] ^= (uint8_t)(tb >> (i * 8));
+        seed[i + 8] ^= (uint8_t)((uintptr_t)slot >> (i * 8));
+    }
+    br_ssl_engine_inject_entropy(&slot->sc.eng, seed, sizeof(seed));
+
+    br_ssl_engine_set_buffer(&slot->sc.eng, slot->iobuf, sizeof(slot->iobuf), 1);
+    br_ssl_client_reset(&slot->sc, host, 0);
+    br_sslio_init(&slot->ioc, &slot->sc.eng, tls_low_read, slot, tls_low_write, slot);
+
+    if (br_sslio_flush(&slot->ioc) < 0) {
+        int ssl_err = br_ssl_engine_last_error(&slot->sc.eng);
+        int io_err = slot->last_io_errno;
+        net_hal_log("TLS ERR", "TLS handshake failed for %s:%u (ssl_err=%d, io_errno=%d)",
+                    host, (unsigned)port, ssl_err, io_err);
+        tls_free_slot(sock);
+        close(sock);
+        if (out_errno) *out_errno = (io_err != 0) ? io_err : EIO;
+        return -1;
+    }
+
+    *out_sock = sock;
+    return 0;
+}
+
+void net_hal_close(int sock)
+{
+    if (sock < 0) return;
+    tls_free_slot(sock);
+    close(sock);
+}
+
 int net_hal_send_all(int sock, const void *buf, size_t len, int timeout_ms,
                      volatile bool *abort_flag, int *out_errno)
 {
@@ -712,63 +1086,33 @@ int net_hal_send_all(int sock, const void *buf, size_t len, int timeout_ms,
     if (timeout_ms <= 0) timeout_ms = 10000;
     uint64_t deadline = net_hal_time_ms() + (uint64_t)timeout_ms;
 
+    NetTlsSlot *slot = tls_find_slot(sock);
+    if (slot) {
+        slot->io_deadline_ms = deadline;
+        slot->io_abort_flag = abort_flag;
+        slot->last_io_errno = 0;
+        if (br_sslio_write_all(&slot->ioc, buf, len) < 0 ||
+            br_sslio_flush(&slot->ioc) < 0) {
+            int ssl_err = br_ssl_engine_last_error(&slot->sc.eng);
+            int io_err = slot->last_io_errno;
+            if (out_errno) *out_errno = (io_err != 0) ? io_err : EPIPE;
+            net_hal_log("TLS ERR", "br_sslio_write_all failed (ssl_err=%d, io_errno=%d)",
+                        ssl_err, io_err);
+            return -1;
+        }
+        return 0;
+    }
+
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent_total = 0;
 
     while (sent_total < len) {
-        if (abort_flag && *abort_flag) {
-            if (out_errno) *out_errno = ECANCELED;
+        int n = raw_tcp_send_some(sock, p + sent_total, len - sent_total,
+                                  deadline, abort_flag, out_errno);
+        if (n <= 0) {
             return -1;
         }
-        if (!net_hal_is_connected()) {
-            if (out_errno) *out_errno = ENETDOWN;
-            return -1;
-        }
-
-        uint64_t now = net_hal_time_ms();
-        if (now >= deadline) {
-            if (out_errno) *out_errno = ETIMEDOUT;
-            return -1;
-        }
-
-        uint64_t rem = deadline - now;
-        int slice_ms = (rem > NET_HAL_SLICE_MS) ? NET_HAL_SLICE_MS : (int)rem;
-        if (slice_ms < 1) slice_ms = 1;
-
-        struct pollfd pfd;
-        pfd.fd = sock;
-        pfd.events = POLLOUT;
-        pfd.revents = 0;
-
-        int sret = poll(&pfd, 1, slice_ms);
-        if (sret < 0) {
-            int err = read_net_errno();
-            if (err == EINTR) continue;
-            if (out_errno) *out_errno = err;
-            return -1;
-        }
-        if (sret == 0) {
-            continue;
-        }
-        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
-            if (out_errno) *out_errno = EPIPE;
-            return -1;
-        }
-
-        ssize_t n = send(sock, p + sent_total, len - sent_total, 0);
-        if (n > 0) {
-            sent_total += (size_t)n;
-        } else if (n == 0) {
-            if (out_errno) *out_errno = EPIPE;
-            return -1;
-        } else {
-            int err = read_net_errno();
-            if (err == EINTR || err == EAGAIN || err == EWOULDBLOCK) {
-                continue;
-            }
-            if (out_errno) *out_errno = err;
-            return -1;
-        }
+        sent_total += (size_t)n;
     }
 
     return 0;
@@ -787,66 +1131,36 @@ int net_hal_recv_some(int sock, void *buf, size_t len, int timeout_ms,
     if (timeout_ms <= 0) timeout_ms = 10000;
     uint64_t deadline = net_hal_time_ms() + (uint64_t)timeout_ms;
 
-    for (;;) {
-        if (abort_flag && *abort_flag) {
-            if (out_errno) *out_errno = ECANCELED;
-            return -1;
-        }
-        if (!net_hal_is_connected()) {
-            if (out_errno) *out_errno = ENETDOWN;
-            return -1;
-        }
+    NetTlsSlot *slot = tls_find_slot(sock);
+    if (slot) {
+        slot->io_deadline_ms = deadline;
+        slot->io_abort_flag = abort_flag;
+        slot->last_io_errno = 0;
+        slot->tcp_eof = false;
 
-        uint64_t now = net_hal_time_ms();
-        if (now >= deadline) {
-            if (out_errno) *out_errno = ETIMEDOUT;
-            return -1;
+        int n = br_sslio_read(&slot->ioc, buf, len);
+        if (n > 0) {
+            return n;
         }
-
-        uint64_t rem = deadline - now;
-        int slice_ms = (rem > NET_HAL_SLICE_MS) ? NET_HAL_SLICE_MS : (int)rem;
-        if (slice_ms < 1) slice_ms = 1;
-
-        struct pollfd pfd;
-        pfd.fd = sock;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-
-        int sret = poll(&pfd, 1, slice_ms);
-        if (sret < 0) {
-            int err = read_net_errno();
-            if (err == EINTR) continue;
-            if (out_errno) *out_errno = err;
-            return -1;
+        unsigned st = br_ssl_engine_current_state(&slot->sc.eng);
+        int ssl_err = br_ssl_engine_last_error(&slot->sc.eng);
+        if ((st & BR_SSL_CLOSED) && ssl_err == BR_ERR_OK) {
+            return 0;
         }
-        if (sret == 0) {
-            continue;
+        if (slot->tcp_eof && slot->last_io_errno == 0) {
+            return 0;
         }
-
-        /* Socket is readable: retry EINTR, return to poll() on spurious EAGAIN */
-        for (;;) {
-            if (abort_flag && *abort_flag) {
-                if (out_errno) *out_errno = ECANCELED;
-                return -1;
-            }
-            ssize_t n = recv(sock, buf, len, 0);
-            if (n > 0) {
-                return (int)n;
-            }
-            if (n == 0) {
-                return 0;
-            }
-            int err = read_net_errno();
-            if (err == EINTR) {
-                continue;
-            }
-            if (err == EAGAIN || err == EWOULDBLOCK) {
-                break;
-            }
-            if (out_errno) *out_errno = err;
-            return -1;
+        if (out_errno) {
+            *out_errno = (slot->last_io_errno != 0) ? slot->last_io_errno : EIO;
         }
+        if (ssl_err != BR_ERR_OK && slot->last_io_errno != ECANCELED) {
+            net_hal_log("TLS ERR", "br_sslio_read failed (ssl_err=%d, io_errno=%d)",
+                        ssl_err, slot->last_io_errno);
+        }
+        return -1;
     }
+
+    return raw_tcp_recv_some(sock, buf, len, deadline, abort_flag, out_errno);
 }
 
 /* ── Sanitization & URL Encoding ── */

@@ -17,7 +17,8 @@ DATA		:=	data
 TARGET		:=	monochrome_ps3
 BUILD		:=	build
 SOURCES		:=	source
-INCLUDES	:=	include
+INCLUDES	:=	include third_party/bearssl/inc
+SHADERS		:=	shaders
 
 TITLE		:=	Monochrome Music Player
 APPID		:=	MONO00024
@@ -34,7 +35,7 @@ SFOXML		:=	$(CURDIR)/sfo.xml
 BUILD_GIT_SHA := $(shell git rev-parse --short HEAD 2>/dev/null || echo nogit)
 BUILD_TIME := $(shell date -u +"%Y-%m-%d_%H:%M:%SZ")
 
-CFLAGS		=	-O2 -Wall -mcpu=cell $(MACHDEP) $(INCLUDE) -I$(PORTLIBS)/include \
+CFLAGS		=	-O2 -Wall -mcpu=cell -maltivec $(MACHDEP) $(INCLUDE) -I$(PORTLIBS)/include \
 				-DAPP_BUILD_SHA=\"$(BUILD_GIT_SHA)\" -DAPP_BUILD_TIME=\"$(BUILD_TIME)\"
 CXXFLAGS	=	$(CFLAGS)
 
@@ -43,7 +44,7 @@ LDFLAGS		=	$(MACHDEP) -Wl,-Map,$(notdir $@).map
 #---------------------------------------------------------------------------------
 # any extra libraries we wish to link with the project
 #---------------------------------------------------------------------------------
-LIBS	:=	-lfreetype -lpng -lz -lrsx -lgcm_sys -laudio -lnet -lnetctl -lsysmodule -lio -lsysutil -lrt -llv2 -lm -ljpeg
+LIBS	:=	-lpng -lz -lrsx -lgcm_sys -laudio -lnet -lnetctl -lsysmodule -lio -lsysutil -lrt -llv2 -lm -ljpeg
 
 #---------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level containing
@@ -61,7 +62,8 @@ ifneq ($(BUILD),$(notdir $(CURDIR)))
 export OUTPUT	:=	$(CURDIR)/$(TARGET)
 
 export VPATH	:=	$(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
-					$(foreach dir,$(DATA),$(CURDIR)/$(dir))
+					$(foreach dir,$(DATA),$(CURDIR)/$(dir)) \
+					$(foreach dir,$(SHADERS),$(CURDIR)/$(dir))
 
 export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 
@@ -75,6 +77,8 @@ CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 sFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
 SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.S)))
 BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
+VCGFILES	:=	$(foreach dir,$(SHADERS),$(notdir $(wildcard $(dir)/*.vcg)))
+FCGFILES	:=	$(foreach dir,$(SHADERS),$(notdir $(wildcard $(dir)/*.fcg)))
 
 #---------------------------------------------------------------------------------
 # use CXX for linking C++ projects, CC for standard C
@@ -102,6 +106,12 @@ export INCLUDE	:=	$(foreach dir,$(INCLUDES), -I$(CURDIR)/$(dir)) \
 #---------------------------------------------------------------------------------
 export LIBPATHS	:=	$(foreach dir,$(LIBDIRS),-L$(dir)/lib) \
 					$(LIBPSL1GHT_LIB)
+
+export BEARSSL_DIR	:=	$(CURDIR)/third_party/bearssl
+export BEARSSL_LIB	:=	$(BUILDDIR)/libbearssl.a
+export BEARSSL_CFILES	:=	$(shell find $(BEARSSL_DIR)/src -name '*.c')
+export BEARSSL_OBJS	:=	$(patsubst $(BEARSSL_DIR)/src/%.c,$(BUILDDIR)/bearssl/%.o,$(BEARSSL_CFILES))
+export BEARSSL_CFLAGS	:=	-O2 -Wall -mcpu=cell $(MACHDEP) -DBR_64=1 -I$(BEARSSL_DIR)/inc -I$(BEARSSL_DIR)/src
 
 export OUTPUT	:=	$(CURDIR)/$(TARGET)
 .PHONY: $(BUILD) clean bin
@@ -133,13 +143,29 @@ DEPENDS	:=	$(OFILES:.o=.d)
 # main targets
 #---------------------------------------------------------------------------------
 $(OUTPUT).self: $(OUTPUT).elf
-$(OUTPUT).elf:	$(OFILES)
+$(OUTPUT).elf:	$(OFILES) $(BEARSSL_LIB)
+
+$(BEARSSL_LIB): $(BEARSSL_OBJS)
+	@echo archiving libbearssl.a
+	@$(AR) rcs $@ $^
+
+$(BUILDDIR)/bearssl/%.o: $(BEARSSL_DIR)/src/%.c
+	@mkdir -p $(dir $@)
+	@$(CC) $(BEARSSL_CFLAGS) -c $< -o $@
 
 #---------------------------------------------------------------------------------
 # This rule links in binary data with the .bin extension
 #---------------------------------------------------------------------------------
 %.bin.o	:	%.bin
 #---------------------------------------------------------------------------------
+	@echo $(notdir $<)
+	@$(bin2o)
+
+%.vpo.o	:	%.vpo
+	@echo $(notdir $<)
+	@$(bin2o)
+
+%.fpo.o	:	%.fpo
 	@echo $(notdir $<)
 	@$(bin2o)
 

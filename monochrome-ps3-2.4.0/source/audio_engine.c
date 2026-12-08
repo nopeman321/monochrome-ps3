@@ -36,6 +36,7 @@
 #include "ui_i18n.h"
 
 #include "audio_engine.h"
+#include "platform.h"
 #include "http_client.h"
 #include "monochrome.h"
 #include "net_hal.h"
@@ -44,7 +45,8 @@
 #define NUM_CHANNELS 2
 
 #define API_HOST "tracks.monochrome.st"
-#define API_PORT 80
+#define API_PORT 443
+#define API_USE_TLS true
 
 #define STREAM_BUFFER_CAPACITY (24 * 1024 * 1024) /* 24 MB XDR buffer */
 #define PREBUFFER_THRESHOLD    (2 * 1024 * 1024)  /* 2 MB (~10-12s de audio FLAC) prellenado para streaming sin cortes */
@@ -102,9 +104,7 @@ static bool s_stream_cond_inited = false;
 
 static uint64_t get_time_usec(void)
 {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
+    return platform_get_monotonic_usec();
 }
 
 /* ── Hardware Audio State ── */
@@ -125,12 +125,15 @@ static bool s_audio_port_opened = false;
 static bool s_audio_port_started = false;
 
 static volatile bool s_engine_running = false;
+static volatile bool s_dec_active = false;
+static volatile bool s_track_finished = false;
 static volatile bool s_is_playing = false;
 static volatile bool s_ring_primed = false;
 static volatile float s_volume = 0.85f;
 static volatile uint32_t s_hw_underruns = 0;
 static volatile uint32_t s_ring_underruns = 0;
 static u32 s_write_block = 0;
+static uint32_t s_played_rem_48k = 0;
 
 static float s_vis_bands[VIS_BANDS];
 static float s_vis_pcm[2][VIS_PCM_SAMPLES];
@@ -192,6 +195,8 @@ void audio_engine_clear_error(void)
 static float s_ring_buffer[RING_BUFFER_FRAMES * 2];
 static volatile size_t s_ring_write_pos = 0;
 static volatile size_t s_ring_read_pos = 0;
+static volatile bool s_ring_flush_req = false;
+static uint64_t s_resamp_pos_fp = 0;
 
 static inline size_t ring_frames_available(void)
 {
@@ -216,30 +221,36 @@ static inline size_t ring_space_available(void)
 
 static void ring_write_frames(const float *src, size_t count)
 {
+    if (count == 0) return;
     size_t w = s_ring_write_pos;
-    for (size_t i = 0; i < count; i++) {
-        s_ring_buffer[w * 2 + 0] = src[i * 2 + 0];
-        s_ring_buffer[w * 2 + 1] = src[i * 2 + 1];
-        w = (w + 1) % RING_BUFFER_FRAMES;
+    size_t first = RING_BUFFER_FRAMES - w;
+    if (first > count) first = count;
+    memcpy(&s_ring_buffer[w * 2], src, first * 2 * sizeof(float));
+    if (count > first) {
+        memcpy(&s_ring_buffer[0], src + first * 2, (count - first) * 2 * sizeof(float));
     }
+    w = (w + count) % RING_BUFFER_FRAMES;
     __asm__ volatile("lwsync" ::: "memory");
     s_ring_write_pos = w;
 }
 
 static void ring_read_frames(float *dst, size_t count)
 {
+    if (count == 0) return;
     size_t r = s_ring_read_pos;
-    __asm__ volatile("isync" ::: "memory");
-    for (size_t i = 0; i < count; i++) {
-        dst[i * 2 + 0] = s_ring_buffer[r * 2 + 0];
-        dst[i * 2 + 1] = s_ring_buffer[r * 2 + 1];
-        r = (r + 1) % RING_BUFFER_FRAMES;
+    __asm__ volatile("lwsync" ::: "memory");
+    size_t first = RING_BUFFER_FRAMES - r;
+    if (first > count) first = count;
+    memcpy(dst, &s_ring_buffer[r * 2], first * 2 * sizeof(float));
+    if (count > first) {
+        memcpy(dst + first * 2, &s_ring_buffer[0], (count - first) * 2 * sizeof(float));
     }
+    r = (r + count) % RING_BUFFER_FRAMES;
     __asm__ volatile("lwsync" ::: "memory");
     s_ring_read_pos = r;
 }
 
-/* ── Streaming Buffer & Context ── */
+static volatile bool s_dec_eof = false;
 static uint8_t *s_stream_media_buffer = NULL;
 static StreamContext s_stream_ctx;
 
@@ -263,7 +274,7 @@ static void close_stream_sock_net_only(int sock)
         s_stream_ctx.sock = -1;
     }
     if (s_stream_mutex_inited) sysMutexUnlock(s_stream_mutex);
-    close(sock);
+    net_hal_close(sock);
 }
 
 /* ── Ring Buffer Write Helper for Progressive FLAC Streaming ── */
@@ -316,8 +327,8 @@ static size_t flac_stream_read(void *pUserData, void *pBufferOut, size_t bytesTo
     }
     if (s_stream_mutex_inited) sysMutexUnlock(s_stream_mutex);
 
-    __asm__ volatile("lwsync" ::: "memory");
     uint64_t rec = ctx->received;
+    __asm__ volatile("lwsync" ::: "memory");
     if (ctx->cursor >= rec) return 0;
 
     uint64_t avail = rec - ctx->cursor;
@@ -410,22 +421,42 @@ static void audio_hw_thread_func(void *arg)
 
         u32 nblocks = (u32)s_config.numBlocks;
         if (nblocks == 0 || nblocks > 32) nblocks = 8;
-        s_write_block = (s_write_block + 1) % nblocks;
+        if (s_config.readIndex != 0 && (s_config.readIndex & 7u) == 0) {
+            u64 dma_read = *(volatile u64 *)(uintptr_t)s_config.readIndex;
+            s_write_block = (u32)((dma_read + 2ULL) % (u64)nblocks);
+        } else {
+            s_write_block = (s_write_block + 1) % nblocks;
+        }
         u32 write_block = s_write_block;
         float *dest = (float *)((u64)s_config.audioDataStart) + (NUM_CHANNELS * AUDIO_BLOCK_SAMPLES * write_block);
 
+        if (s_ring_flush_req) {
+            s_ring_read_pos = s_ring_write_pos;
+            s_ring_flush_req = false;
+            __asm__ volatile("lwsync" ::: "memory");
+        }
+
         if (!s_is_playing || !s_ring_primed) {
             memset(dest, 0, AUDIO_BLOCK_SAMPLES * NUM_CHANNELS * sizeof(float));
-            for (int b = 0; b < VIS_BANDS; b++) s_vis_bands[b] *= 0.85f;
             continue;
         }
 
         size_t avail = ring_frames_available();
         if (avail < AUDIO_BLOCK_SAMPLES) {
+            if (s_dec_eof && avail > 0) {
+                memset(temp_block, 0, sizeof(temp_block));
+                ring_read_frames(temp_block, avail);
+                for (size_t i = 0; i < avail; i++) {
+                    dest[i * 2 + 0] = temp_block[i * 2 + 0] * s_volume;
+                    dest[i * 2 + 1] = temp_block[i * 2 + 1] * s_volume;
+                }
+                memset(dest + avail * 2, 0, (AUDIO_BLOCK_SAMPLES - avail) * NUM_CHANNELS * sizeof(float));
+                s_ring_primed = false;
+                continue;
+            }
             s_ring_primed = false;
             s_ring_underruns++;
             memset(dest, 0, AUDIO_BLOCK_SAMPLES * NUM_CHANNELS * sizeof(float));
-            for (int b = 0; b < VIS_BANDS; b++) s_vis_bands[b] *= 0.85f;
             continue;
         }
 
@@ -433,10 +464,9 @@ static void audio_hw_thread_func(void *arg)
 
         uint32_t sr = s_stream_sample_rate;
         if (sr == 0) sr = 44100;
-        s_played_pcm_frames += ((uint64_t)AUDIO_BLOCK_SAMPLES * (uint64_t)sr) / 48000ULL;
-
-        float band_energy[VIS_BANDS];
-        memset(band_energy, 0, sizeof(band_energy));
+        uint64_t num = (uint64_t)AUDIO_BLOCK_SAMPLES * (uint64_t)sr + (uint64_t)s_played_rem_48k;
+        s_played_pcm_frames += num / 48000ULL;
+        s_played_rem_48k = (uint32_t)(num % 48000ULL);
 
         for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
             float l = temp_block[i * 2 + 0] * s_volume;
@@ -449,18 +479,9 @@ static void audio_hw_thread_func(void *arg)
 
             dest[i * 2 + 0] = l;
             dest[i * 2 + 1] = r;
-
-            int bin = (i * VIS_BANDS) / AUDIO_BLOCK_SAMPLES;
-            band_energy[bin] += (fabsf(l) + fabsf(r));
         }
 
-        for (int b = 0; b < VIS_BANDS; b++) {
-            float avg = band_energy[b] / (float)(AUDIO_BLOCK_SAMPLES / VIS_BANDS);
-            s_vis_bands[b] = (s_vis_bands[b] * 0.60f) + (avg * 0.40f);
-            if (s_vis_bands[b] > 1.0f) s_vis_bands[b] = 1.0f;
-        }
-
-        /* Double-buffered mono PCM snapshot for procedural oscilloscope/visualizers */
+        /* Double-buffered mono PCM snapshot for procedural oscilloscope/FFT */
         int wb = s_vis_pcm_write_buf ^ 1;
         int stride = AUDIO_BLOCK_SAMPLES / VIS_PCM_SAMPLES;
         if (stride < 1) stride = 1;
@@ -559,8 +580,12 @@ static int stream_connect_http(const char *track_id, uint32_t seq, uint64_t offs
 
         int sock = -1;
         int net_err = 0;
-        if (net_hal_connect(API_HOST, API_PORT, timeout_ms, &s_stream_ctx.abort, &sock, &net_err) != 0 || sock < 0) {
-            net_hal_log("AUDIO", "[ERROR] net_hal_connect a %s:%d fallo (errno: %d)", API_HOST, API_PORT, net_err);
+        int conn_rc = API_USE_TLS
+            ? net_hal_connect_tls(API_HOST, API_PORT, timeout_ms, &s_stream_ctx.abort, &sock, &net_err)
+            : net_hal_connect(API_HOST, API_PORT, timeout_ms, &s_stream_ctx.abort, &sock, &net_err);
+        if (conn_rc != 0 || sock < 0) {
+            net_hal_log("AUDIO", "[ERROR] net_hal_connect a %s:%d (tls=%d) fallo (errno: %d)",
+                        API_HOST, API_PORT, API_USE_TLS ? 1 : 0, net_err);
             continue;
         }
 
@@ -570,7 +595,7 @@ static int stream_connect_http(const char *track_id, uint32_t seq, uint64_t offs
         if (s_stream_mutex_inited) sysMutexLock(s_stream_mutex, 0);
         if (!s_engine_running || seq != s_track_sequence || s_stream_ctx.abort) {
             if (s_stream_mutex_inited) sysMutexUnlock(s_stream_mutex);
-            close(sock);
+            net_hal_close(sock);
             return -1;
         }
         s_stream_ctx.sock = sock;
@@ -579,20 +604,20 @@ static int stream_connect_http(const char *track_id, uint32_t seq, uint64_t offs
         char req[1024];
         if (offset > 0) {
             snprintf(req, sizeof(req),
-                     "GET /track/%s HTTP/1.1\r\n"
+                     "GET /track/%s HTTP/1.0\r\n"
                      "Host: %s\r\n"
                      "Range: bytes=%llu-\r\n"
                      "User-Agent: Monochrome-PS3/2.4.0 (PSL1GHT)\r\n"
                      "Accept: application/octet-stream, audio/flac, */*\r\n"
-                     "Connection: keep-alive\r\n\r\n",
+                     "Connection: close\r\n\r\n",
                      track_id, API_HOST, (unsigned long long)offset);
         } else {
             snprintf(req, sizeof(req),
-                     "GET /track/%s HTTP/1.1\r\n"
+                     "GET /track/%s HTTP/1.0\r\n"
                      "Host: %s\r\n"
                      "User-Agent: Monochrome-PS3/2.4.0 (PSL1GHT)\r\n"
                      "Accept: application/octet-stream, audio/flac, */*\r\n"
-                     "Connection: keep-alive\r\n\r\n",
+                     "Connection: close\r\n\r\n",
                      track_id, API_HOST);
         }
 
@@ -728,7 +753,7 @@ static void stream_download_worker_func(void *arg)
 
     while (s_engine_running) {
         if (s_stream_mutex_inited) sysMutexLock(s_stream_mutex, 0);
-        while (s_engine_running && current_seq == s_track_sequence) {
+        while (s_engine_running && (current_seq == s_track_sequence || s_dec_active)) {
             if (s_stream_cond_inited) {
                 sysCondWait(s_stream_cond, 250000);
             } else {
@@ -744,12 +769,19 @@ static void stream_download_worker_func(void *arg)
 
         current_seq = s_track_sequence;
 
-        /* Reset stream context safely under s_stream_mutex */
-        memset(&s_stream_ctx, 0, sizeof(StreamContext));
+        /* Reset stream context safely under s_stream_mutex (mono_dec is idle) */
+        s_stream_ctx.received = 0;
+        s_stream_ctx.cursor = 0;
+        s_stream_ctx.download_complete = false;
+        s_stream_ctx.abort = false;
+        s_stream_ctx.seq = 0;
+        s_stream_ctx.is_cached = false;
         s_stream_ctx.sock = -1;
         s_stream_ctx.data = s_stream_media_buffer;
         s_stream_ctx.capacity = STREAM_BUFFER_CAPACITY;
-        s_stream_ctx.abort = false;
+        memset(s_stream_ctx.track_id, 0, sizeof(s_stream_ctx.track_id));
+        memset(s_stream_ctx.title, 0, sizeof(s_stream_ctx.title));
+        memset(s_stream_ctx.cache_path, 0, sizeof(s_stream_ctx.cache_path));
         strncpy(s_stream_ctx.track_id, s_pending_track_id, sizeof(s_stream_ctx.track_id) - 1);
         strncpy(s_stream_ctx.title, s_pending_track_title, sizeof(s_stream_ctx.title) - 1);
         if (s_stream_mutex_inited) sysMutexUnlock(s_stream_mutex);
@@ -792,8 +824,15 @@ static void stream_download_worker_func(void *arg)
             fseek(f_cache, 0, SEEK_SET);
 
             if (fsize > 1024 && (size_t)fsize <= STREAM_BUFFER_CAPACITY) {
-                size_t read_bytes = fread(s_stream_ctx.data, 1, (size_t)fsize, f_cache);
-                if (read_bytes == (size_t)fsize) {
+                size_t read_bytes = 0;
+                while (read_bytes < (size_t)fsize && s_engine_running && !s_stream_ctx.abort && current_seq == s_track_sequence) {
+                    size_t chunk = (size_t)fsize - read_bytes;
+                    if (chunk > 65536u) chunk = 65536u;
+                    size_t n = fread(s_stream_ctx.data + read_bytes, 1, chunk, f_cache);
+                    if (n == 0) break;
+                    read_bytes += n;
+                }
+                if (read_bytes == (size_t)fsize && s_engine_running && !s_stream_ctx.abort) {
                     if (s_stream_mutex_inited) sysMutexLock(s_stream_mutex, 0);
                     s_stream_ctx.received = read_bytes;
                     s_stream_ctx.download_complete = true;
@@ -1029,10 +1068,18 @@ static void stream_download_worker_func(void *arg)
                         enforce_cache_quota();
                         FILE *fc = fopen(s_stream_ctx.cache_path, "wb");
                         if (fc) {
-                            size_t written = fwrite(s_stream_ctx.data, 1, (size_t)s_stream_ctx.received, fc);
+                            size_t total = (size_t)s_stream_ctx.received;
+                            size_t written = 0;
+                            while (written < total && s_engine_running && !s_stream_ctx.abort && current_seq == s_track_sequence) {
+                                size_t chunk = total - written;
+                                if (chunk > 65536u) chunk = 65536u;
+                                size_t w = fwrite(s_stream_ctx.data + written, 1, chunk, fc);
+                                if (w == 0) break;
+                                written += w;
+                            }
                             int f_err = errno;
                             fclose(fc);
-                            if (written == (size_t)s_stream_ctx.received) {
+                            if (written == total && s_engine_running && !s_stream_ctx.abort) {
                                 net_hal_log("AUDIO", "[CACHE GUARDADO] %llu bytes en %s",
                                             (unsigned long long)s_stream_ctx.received, s_stream_ctx.cache_path);
                             } else {
@@ -1090,8 +1137,22 @@ static void stream_decode_worker_func(void *arg)
     (void)arg;
     net_hal_log("AUDIO", "[DECODE WORKER] Hilo de decodificacion FLAC iniciado (PPU prio 700)");
 
-    float in_chunk_44k[(CHUNK_IN_44K + 1) * 2];
-    float out_chunk_48k[CHUNK_OUT_FRAMES * 2];
+    static union {
+        struct {
+            float in_chunk_44k[(CHUNK_IN_44K + 1) * 2];
+            float out_chunk_48k[CHUNK_OUT_FRAMES * 2];
+        } s44;
+        struct {
+            float in_chunk_96k[CHUNK_OUT_FRAMES * 2 * 2];
+            float out_chunk_48k[CHUNK_OUT_FRAMES * 2];
+        } s96;
+        struct {
+            float in_sub_192k[320 * 4 * 2];
+            float out_chunk_48k[CHUNK_OUT_FRAMES * 2];
+        } s192;
+    } dec_buf;
+    float *in_chunk_44k = dec_buf.s44.in_chunk_44k;
+    float *out_chunk_48k = dec_buf.s44.out_chunk_48k;
     uint32_t current_seq = 0;
 
     while (s_engine_running) {
@@ -1112,11 +1173,11 @@ static void stream_decode_worker_func(void *arg)
         current_seq = s_track_sequence;
 
         /* Flush ring buffer (s_ring_primed is false so mono_hw is idle) */
-        s_ring_read_pos = 0;
-        s_ring_write_pos = 0;
+        s_ring_flush_req = true;
         __asm__ volatile("lwsync" ::: "memory");
         s_resample_boundary[0] = 0.0f;
         s_resample_boundary[1] = 0.0f;
+        s_resamp_pos_fp = 0;
         s_total_pcm_frames = 0;
         s_current_pcm_frame = 0;
         s_played_pcm_frames = 0;
@@ -1185,11 +1246,24 @@ static void stream_decode_worker_func(void *arg)
             continue;
         }
 
+        s_dec_eof = false;
+        if (s_stream_mutex_inited) sysMutexLock(s_stream_mutex, 0);
+        s_dec_active = true;
         s_stream_ctx.cursor = 0;
+        if (s_stream_mutex_inited) sysMutexUnlock(s_stream_mutex);
+
         drflac *pFlac = drflac_open_relaxed(flac_stream_read, flac_stream_seek, flac_stream_tell,
                                             drflac_container_native, &s_stream_ctx, NULL);
         if (!pFlac) {
             net_hal_log("AUDIO", "[DECODE ERROR] drflac_open_relaxed fallo para %s", s_stream_ctx.track_id);
+            if (s_stream_mutex_inited) sysMutexLock(s_stream_mutex, 0);
+            s_dec_active = false;
+            s_has_error = true;
+            s_is_playing = false;
+            s_stream_ctx.abort = true;
+            if (s_stream_ctx.sock >= 0) shutdown(s_stream_ctx.sock, SHUT_RDWR);
+            if (s_stream_cond_inited) sysCondBroadcast(s_stream_cond);
+            if (s_stream_mutex_inited) sysMutexUnlock(s_stream_mutex);
             continue;
         }
 
@@ -1213,6 +1287,7 @@ static void stream_decode_worker_func(void *arg)
             if (s_stream_mutex_inited) sysMutexLock(s_stream_mutex, 0);
             snprintf(s_status_message, sizeof(s_status_message), ui_tr(STR_AUDIO_UNSUP_FMT), srate, chans);
             s_last_error_code = 415;
+            s_dec_active = false;
             s_has_error = true;
             s_is_playing = false;
             s_stream_ctx.abort = true;
@@ -1236,12 +1311,14 @@ static void stream_decode_worker_func(void *arg)
                         target_frame = (s_total_pcm_frames > 1) ? (s_total_pcm_frames - 1) : 0;
                     }
                     s_ring_primed = false;
-                    s_ring_read_pos = s_ring_write_pos;
+                    s_ring_flush_req = true;
+                    __asm__ volatile("lwsync" ::: "memory");
                     if (drflac_seek_to_pcm_frame(pFlac, target_frame)) {
                         s_current_pcm_frame = target_frame;
                         s_played_pcm_frames = target_frame;
                         s_resample_boundary[0] = 0.0f;
                         s_resample_boundary[1] = 0.0f;
+                        s_resamp_pos_fp = 0;
                         net_hal_log("AUDIO", "[SEEK] Salto a frame %llu (%.1f%%)",
                                     (unsigned long long)target_frame, target_p * 100.0f);
                     } else {
@@ -1297,16 +1374,29 @@ static void stream_decode_worker_func(void *arg)
                     if (out_frames > CHUNK_OUT_FRAMES) out_frames = CHUNK_OUT_FRAMES;
                 }
 
-                for (size_t k = 0; k < out_frames; k++) {
-                    float in_pos = (float)k * (147.0f / 160.0f);
-                    int idx = (int)in_pos;
-                    float frac = in_pos - (float)idx;
-                    if (idx + 1 >= (int)read_frames + 1) idx = (int)read_frames - 1;
-                    if (idx < 0) idx = 0;
+                /* Persistent 32.32 fixed-point phase accumulator (147/160) */
+                if (s_current_pcm_frame == read_frames) {
+                    s_resamp_pos_fp = 0;
+                }
+                const uint64_t step_fp = (147ULL << 32) / 160ULL;
+                const float inv_2p32 = 1.0f / 4294967296.0f;
+                int max_idx = (int)read_frames - 1;
+                if (max_idx < 0) max_idx = 0;
+
+                size_t k = 0;
+                uint64_t limit_fp = (uint64_t)read_frames << 32;
+                while (k < CHUNK_OUT_FRAMES && s_resamp_pos_fp < limit_fp) {
+                    int idx = (int)(s_resamp_pos_fp >> 32);
+                    float frac = (float)(uint32_t)(s_resamp_pos_fp & 0xFFFFFFFFULL) * inv_2p32;
+                    if (idx > max_idx) idx = max_idx;
 
                     out_chunk_48k[k * 2 + 0] = (1.0f - frac) * in_chunk_44k[idx * 2 + 0] + frac * in_chunk_44k[(idx + 1) * 2 + 0];
                     out_chunk_48k[k * 2 + 1] = (1.0f - frac) * in_chunk_44k[idx * 2 + 1] + frac * in_chunk_44k[(idx + 1) * 2 + 1];
+                    s_resamp_pos_fp += step_fp;
+                    k++;
                 }
+                s_resamp_pos_fp = (s_resamp_pos_fp >= limit_fp) ? (s_resamp_pos_fp - limit_fp) : 0;
+                out_frames = k;
 
                 ring_write_frames(out_chunk_48k, out_frames);
                 decoded_out_frames = out_frames;
@@ -1332,7 +1422,7 @@ static void stream_decode_worker_func(void *arg)
                 ring_write_frames(out_chunk_48k, (size_t)read_frames);
                 decoded_out_frames = (size_t)read_frames;
             } else if (srate == 96000) {
-                float in_chunk_96k[CHUNK_OUT_FRAMES * 2 * 2];
+                float *in_chunk_96k = dec_buf.s96.in_chunk_96k;
                 drflac_uint64 read_frames = drflac_read_pcm_frames_f32(pFlac, CHUNK_OUT_FRAMES * 2, in_chunk_96k);
                 if (read_frames == 0) {
                     if (s_stream_ctx.download_complete || s_stream_ctx.abort || s_has_error) {
@@ -1351,18 +1441,20 @@ static void stream_decode_worker_func(void *arg)
                     }
                 }
                 s_current_pcm_frame += read_frames;
+                float *out_96k = dec_buf.s96.out_chunk_48k;
                 size_t out_frames = (size_t)(read_frames / 2);
                 for (size_t k = 0; k < out_frames; k++) {
-                    out_chunk_48k[k * 2 + 0] = 0.5f * (in_chunk_96k[(k * 2) * 2 + 0] + in_chunk_96k[(k * 2 + 1) * 2 + 0]);
-                    out_chunk_48k[k * 2 + 1] = 0.5f * (in_chunk_96k[(k * 2) * 2 + 1] + in_chunk_96k[(k * 2 + 1) * 2 + 1]);
+                    out_96k[k * 2 + 0] = 0.5f * (in_chunk_96k[(k * 2) * 2 + 0] + in_chunk_96k[(k * 2 + 1) * 2 + 0]);
+                    out_96k[k * 2 + 1] = 0.5f * (in_chunk_96k[(k * 2) * 2 + 1] + in_chunk_96k[(k * 2 + 1) * 2 + 1]);
                 }
                 if (out_frames > 0) {
-                    ring_write_frames(out_chunk_48k, out_frames);
+                    ring_write_frames(out_96k, out_frames);
                 }
                 decoded_out_frames = out_frames;
             } else if (srate == 192000) {
                 /* 4:1 box-filter downsample in 4 sub-blocks of 320 out frames to keep stack < 12 KB */
-                float in_sub_192k[320 * 4 * 2];
+                float *in_sub_192k = dec_buf.s192.in_sub_192k;
+                float *out_192k = dec_buf.s192.out_chunk_48k;
                 size_t total_out = 0;
                 for (int sub = 0; sub < 4; sub++) {
                     drflac_uint64 read_frames = drflac_read_pcm_frames_f32(pFlac, 320 * 4, in_sub_192k);
@@ -1378,10 +1470,10 @@ static void stream_decode_worker_func(void *arg)
                     size_t sub_out = (size_t)(read_frames / 4);
                     for (size_t k = 0; k < sub_out; k++) {
                         size_t base = k * 4;
-                        out_chunk_48k[(total_out + k) * 2 + 0] = 0.25f * (
+                        out_192k[(total_out + k) * 2 + 0] = 0.25f * (
                             in_sub_192k[(base + 0) * 2 + 0] + in_sub_192k[(base + 1) * 2 + 0] +
                             in_sub_192k[(base + 2) * 2 + 0] + in_sub_192k[(base + 3) * 2 + 0]);
-                        out_chunk_48k[(total_out + k) * 2 + 1] = 0.25f * (
+                        out_192k[(total_out + k) * 2 + 1] = 0.25f * (
                             in_sub_192k[(base + 0) * 2 + 1] + in_sub_192k[(base + 1) * 2 + 1] +
                             in_sub_192k[(base + 2) * 2 + 1] + in_sub_192k[(base + 3) * 2 + 1]);
                     }
@@ -1397,7 +1489,7 @@ static void stream_decode_worker_func(void *arg)
                     usleep(5000);
                     continue;
                 }
-                ring_write_frames(out_chunk_48k, total_out);
+                ring_write_frames(out_192k, total_out);
                 decoded_out_frames = total_out;
             } else {
                 net_hal_log("AUDIO", "[DECODE ERROR] Sample rate no soportado en loop: %u Hz", srate);
@@ -1431,18 +1523,26 @@ static void stream_decode_worker_func(void *arg)
         }
 
         /* Esperar a que el consumidor de audio DMA vacie el ring buffer para reproducir hasta el final */
-        while (s_engine_running && current_seq == s_track_sequence && !s_stream_ctx.abort && ring_frames_available() > 0) {
+        if (ring_frames_available() > 0) s_ring_primed = true;
+        s_dec_eof = true;
+        __asm__ volatile("lwsync" ::: "memory");
+        while (s_engine_running && s_is_playing && current_seq == s_track_sequence && !s_stream_ctx.abort && ring_frames_available() > 0) {
             usleep(10000);
         }
 
         if (s_engine_running && current_seq == s_track_sequence && !s_stream_ctx.abort) {
             s_is_playing = false;
             s_ring_primed = false;
+            s_track_finished = true;
             net_hal_log("AUDIO", "[TRACK FINISHED] Cancion '%s' reproducida completamente (%llu frames).",
                         s_stream_ctx.title, (unsigned long long)s_current_pcm_frame);
         }
 
         drflac_close(pFlac);
+        if (s_stream_mutex_inited) sysMutexLock(s_stream_mutex, 0);
+        s_dec_active = false;
+        if (s_stream_cond_inited) sysCondBroadcast(s_stream_cond);
+        if (s_stream_mutex_inited) sysMutexUnlock(s_stream_mutex);
         net_hal_log("AUDIO", "[STREAM FIN] Fin de sesion de reproduccion para '%s'", s_stream_ctx.title);
     }
 
@@ -1485,7 +1585,10 @@ int audio_engine_init(void)
 
     int ret = audioInit();
     net_hal_log("AUDIO", "[AUDIO] audioInit() -> %d", ret);
-    if (ret != 0) return -1;
+    if (ret != 0) {
+        audio_engine_shutdown();
+        return -1;
+    }
     s_audio_inited = true;
 
     audioPortParam params;
@@ -1497,40 +1600,74 @@ int audio_engine_init(void)
 
     ret = audioPortOpen(&params, &s_port_num);
     net_hal_log("AUDIO", "[AUDIO] audioPortOpen -> %d, portNum: %u", ret, s_port_num);
-    if (ret != 0) return -1;
+    if (ret != 0) {
+        audio_engine_shutdown();
+        return -1;
+    }
     s_audio_port_opened = true;
 
     ret = audioGetPortConfig(s_port_num, &s_config);
     net_hal_log("AUDIO", "[AUDIO] audioGetPortConfig -> %d (portSize: %d B)", ret, s_config.portSize);
+    if (ret != 0 || s_config.audioDataStart == 0) {
+        audio_engine_shutdown();
+        return -1;
+    }
 
     ret = audioCreateNotifyEventQueue(&s_snd_queue, &s_snd_key);
     net_hal_log("AUDIO", "[AUDIO] audioCreateNotifyEventQueue -> %d", ret);
+    if (ret != 0) {
+        audio_engine_shutdown();
+        return -1;
+    }
 
     ret = audioSetNotifyEventQueue(s_snd_key);
-    ret = sysEventQueueDrain(s_snd_queue);
+    if (ret != 0) {
+        audio_engine_shutdown();
+        return -1;
+    }
+    sysEventQueueDrain(s_snd_queue);
 
     ret = audioPortStart(s_port_num);
     net_hal_log("AUDIO", "[AUDIO] audioPortStart -> %d", ret);
-    if (ret == 0) s_audio_port_started = true;
+    if (ret != 0) {
+        audio_engine_shutdown();
+        return -1;
+    }
+    s_audio_port_started = true;
 
     s_engine_running = true;
 
     /* 1. Launch Hardware Consumer Thread (prio 100, real-time audio DMA, 64KB stack, STRICTLY LOCK-FREE) */
     ret = sysThreadCreate(&s_hw_thread_id, audio_hw_thread_func, NULL, 100,
                           0x10000, THREAD_JOINABLE, "mono_hw");
-    if (ret == 0) s_hw_thread_created = true;
+    if (ret != 0) {
+        net_hal_log("AUDIO", "[THREAD ERROR] sysThreadCreate(mono_hw) -> %d", ret);
+        audio_engine_shutdown();
+        return -1;
+    }
+    s_hw_thread_created = true;
     net_hal_log("AUDIO", "[THREAD] sysThreadCreate(mono_hw) -> %d (prio 100)", ret);
 
     /* 2. Launch Progressive Stream & Decoder Thread (prio 700, 128KB stack) */
     ret = sysThreadCreate(&s_stream_thread_id, stream_decode_worker_func, NULL, 700,
                           0x20000, THREAD_JOINABLE, "mono_dec");
-    if (ret == 0) s_stream_thread_created = true;
+    if (ret != 0) {
+        net_hal_log("AUDIO", "[THREAD ERROR] sysThreadCreate(mono_dec) -> %d", ret);
+        audio_engine_shutdown();
+        return -1;
+    }
+    s_stream_thread_created = true;
     net_hal_log("AUDIO", "[THREAD] sysThreadCreate(mono_dec) -> %d (prio 700)", ret);
 
     /* 3. Launch HTTP Streaming Downloader Thread (prio 750, 128KB stack) */
     ret = sysThreadCreate(&s_download_thread_id, stream_download_worker_func, NULL, 750,
                           0x20000, THREAD_JOINABLE, "mono_net");
-    if (ret == 0) s_download_thread_created = true;
+    if (ret != 0) {
+        net_hal_log("AUDIO", "[THREAD ERROR] sysThreadCreate(mono_net) -> %d", ret);
+        audio_engine_shutdown();
+        return -1;
+    }
+    s_download_thread_created = true;
     net_hal_log("AUDIO", "[THREAD] sysThreadCreate(mono_net) -> %d (prio 750)", ret);
 
     return 0;
@@ -1540,12 +1677,12 @@ void audio_engine_shutdown(void)
 {
     net_hal_log("AUDIO", "[CLEANUP] Cerrando subsistema de audio y streaming...");
 
+    if (s_stream_mutex_inited) sysMutexLock(s_stream_mutex, 0);
     s_engine_running = false;
     s_is_playing = false;
     s_ring_primed = false;
-
-    if (s_stream_mutex_inited) sysMutexLock(s_stream_mutex, 0);
     s_stream_ctx.abort = true;
+    __asm__ volatile("lwsync" ::: "memory");
     if (s_stream_ctx.sock >= 0) {
         shutdown(s_stream_ctx.sock, SHUT_RDWR);
     }
@@ -1650,6 +1787,8 @@ void audio_engine_play_track(const char *track_id, const char *title)
     s_ring_primed = false;
     s_ring_underruns = 0;
     s_played_pcm_frames = 0;
+    s_played_rem_48k = 0;
+    s_track_finished = false;
     __asm__ volatile("lwsync" ::: "memory");
 
     s_is_playing = true;
@@ -1673,6 +1812,7 @@ void audio_engine_pause(void)
 
 void audio_engine_resume(void)
 {
+    if (s_track_finished) return;
     s_is_playing = true;
     net_hal_log("AUDIO", "[AUDIO] Reproduccion reanudada");
 }
@@ -1680,6 +1820,15 @@ void audio_engine_resume(void)
 bool audio_engine_is_playing(void)
 {
     return s_is_playing;
+}
+
+bool audio_engine_consume_finished(void)
+{
+    if (s_track_finished) {
+        s_track_finished = false;
+        return true;
+    }
+    return false;
 }
 
 void audio_engine_set_volume(float vol)
@@ -1721,9 +1870,86 @@ void audio_engine_seek(float progress_0_to_1)
 
 void audio_engine_get_vis(float *bands, int num_bands)
 {
+    if (!bands || num_bands <= 0) return;
     int count = (num_bands < VIS_BANDS) ? num_bands : VIS_BANDS;
-    for (int i = 0; i < count; i++) {
-        bands[i] = s_vis_bands[i];
+
+    if (!s_is_playing || !s_ring_primed) {
+        for (int i = 0; i < count; i++) {
+            s_vis_bands[i] *= 0.85f;
+            bands[i] = s_vis_bands[i];
+        }
+        return;
+    }
+
+    /* 128-point Radix-2 FFT on latest double-buffered PCM snapshot */
+    enum { FFT_N = 128 };
+    static float s_hann[FFT_N];
+    static bool s_hann_init = false;
+    if (!s_hann_init) {
+        for (int i = 0; i < FFT_N; i++) {
+            s_hann[i] = 0.5f * (1.0f - cosf((6.2831853f * (float)i) / (float)(FFT_N - 1)));
+        }
+        s_hann_init = true;
+    }
+
+    float pcm[FFT_N];
+    audio_engine_get_pcm(pcm, FFT_N);
+
+    float re[FFT_N], im[FFT_N];
+    for (int i = 0; i < FFT_N; i++) {
+        re[i] = pcm[i] * s_hann[i];
+        im[i] = 0.0f;
+    }
+
+    /* Bit-reversal permutation */
+    for (int i = 1, j = 0; i < FFT_N; i++) {
+        int bit = FFT_N >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+            float tr = re[i]; re[i] = re[j]; re[j] = tr;
+        }
+    }
+
+    /* Butterfly stages */
+    for (int len = 2; len <= FFT_N; len <<= 1) {
+        float ang = -6.2831853f / (float)len;
+        float wlen_r = cosf(ang), wlen_i = sinf(ang);
+        for (int i = 0; i < FFT_N; i += len) {
+            float wr = 1.0f, wi = 0.0f;
+            int half = len >> 1;
+            for (int j = 0; j < half; j++) {
+                float ur = re[i + j], ui = im[i + j];
+                float vr = re[i + j + half] * wr - im[i + j + half] * wi;
+                float vi = re[i + j + half] * wi + im[i + j + half] * wr;
+                re[i + j] = ur + vr;       im[i + j] = ui + vi;
+                re[i + j + half] = ur - vr; im[i + j + half] = ui - vi;
+                float nwr = wr * wlen_r - wi * wlen_i;
+                wi = wr * wlen_i + wi * wlen_r;
+                wr = nwr;
+            }
+        }
+    }
+
+    /* Map 64 positive frequency bins into 16 perceptual log bands */
+    static const int k_bin_edges[VIS_BANDS + 1] = {
+        1, 2, 3, 4, 5, 7, 9, 12, 16, 21, 27, 34, 42, 50, 57, 62, 64
+    };
+    for (int b = 0; b < count; b++) {
+        int b0 = k_bin_edges[b];
+        int b1 = k_bin_edges[b + 1];
+        float sum = 0.0f;
+        for (int k = b0; k < b1; k++) {
+            float mag = sqrtf(re[k] * re[k] + im[k] * im[k]) / (float)(FFT_N / 2);
+            sum += mag;
+        }
+        float avg = (b1 > b0) ? (sum / (float)(b1 - b0)) : 0.0f;
+        float val = sqrtf(avg * 2.2f);
+        if (val > 1.0f) val = 1.0f;
+        s_vis_bands[b] = (val > s_vis_bands[b])
+            ? (s_vis_bands[b] * 0.40f + val * 0.60f)
+            : (s_vis_bands[b] * 0.80f + val * 0.20f);
+        bands[b] = s_vis_bands[b];
     }
 }
 
@@ -1731,6 +1957,7 @@ void audio_engine_get_pcm(float *samples, int num_samples)
 {
     if (!samples || num_samples <= 0) return;
     int rb = s_vis_pcm_write_buf & 1;
+    __asm__ volatile("lwsync" ::: "memory");
     int count = (num_samples < VIS_PCM_SAMPLES) ? num_samples : VIS_PCM_SAMPLES;
     for (int i = 0; i < count; i++) {
         samples[i] = s_vis_pcm[rb][i];

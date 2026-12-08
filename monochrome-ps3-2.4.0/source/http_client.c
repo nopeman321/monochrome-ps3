@@ -26,7 +26,8 @@
 #include "cJSON.h"
 
 #define API_HOST               "tracks.monochrome.st"
-#define API_PORT               80
+#define API_PORT               443
+#define API_USE_TLS            true
 #define HTTP_DEFAULT_BUF_SIZE  (256u * 1024u)
 #define HTTP_MAX_BUF_SIZE      (512u * 1024u)
 #define HTTP_MAX_HEADER_BYTES  (16u * 1024u)
@@ -148,7 +149,7 @@ static void close_tracked_sock(bool track_sock, int *sock_ptr)
     int fd = *sock_ptr;
     *sock_ptr = -1;
     set_active_sock(track_sock, -1);
-    close(fd);
+    net_hal_close(fd);
 }
 
 static bool sleep_interruptible_ms(int delay_ms, volatile bool *abort_flag)
@@ -284,9 +285,9 @@ static bool decode_chunked_inplace(char *body, size_t body_len, size_t *out_deco
 }
 
 static bool parse_redirect_location(const char *headers, const char *hdr_end,
-                                    const char *cur_host, uint16_t cur_port,
+                                    const char *cur_host, uint16_t cur_port, bool cur_tls,
                                     char *out_host, size_t out_host_sz,
-                                    uint16_t *out_port,
+                                    uint16_t *out_port, bool *out_tls,
                                     char *out_path, size_t out_path_sz)
 {
     const char *val = find_header_ci(headers, hdr_end, "Location");
@@ -313,12 +314,15 @@ static bool parse_redirect_location(const char *headers, const char *hdr_end,
     if (loc[0] == '/') {
         safe_copy_str(out_host, out_host_sz, cur_host);
         *out_port = cur_port;
+        *out_tls = cur_tls;
         safe_copy_str(out_path, out_path_sz, loc);
         return true;
     }
 
-    if (strncasecmp(loc, "http://", 7) == 0) {
-        const char *hp = loc + 7;
+    bool is_https = (strncasecmp(loc, "https://", 8) == 0);
+    bool is_http = (strncasecmp(loc, "http://", 7) == 0);
+    if (is_https || is_http) {
+        const char *hp = loc + (is_https ? 8 : 7);
         const char *slash = strchr(hp, '/');
         const char *host_end = slash ? slash : (loc + len);
         const char *colon = NULL;
@@ -333,7 +337,7 @@ static bool parse_redirect_location(const char *headers, const char *hdr_end,
         memcpy(out_host, hp, hlen);
         out_host[hlen] = '\0';
 
-        uint16_t port = 80;
+        uint16_t port = is_https ? 443 : 80;
         if (colon) {
             unsigned long pval = 0;
             const char *pp = colon + 1;
@@ -348,11 +352,11 @@ static bool parse_redirect_location(const char *headers, const char *hdr_end,
             port = (uint16_t)pval;
         }
         *out_port = port;
+        *out_tls = is_https;
         safe_copy_str(out_path, out_path_sz, slash ? slash : "/");
         return true;
     }
 
-    /* Reject https:// (no TLS backend here) or any non-HTTP scheme */
     return false;
 }
 
@@ -386,6 +390,7 @@ static void release_recv_buf(HttpRecvBuf *buf)
 /* ── Unified HTTP GET with Retries, Redirects & Telemetry ── */
 
 static int http_execute_get(const char *initial_host, uint16_t initial_port,
+                            bool initial_tls,
                             const char *initial_path,
                             HttpRecvBuf *buf,
                             volatile bool *abort_flag,
@@ -441,6 +446,7 @@ static int http_execute_get(const char *initial_host, uint16_t initial_port,
 
         char cur_host[128];
         uint16_t cur_port = initial_port;
+        bool cur_tls = initial_tls;
         char cur_path[512];
         safe_copy_str(cur_host, sizeof(cur_host), initial_host);
         safe_copy_str(cur_path, sizeof(cur_path), initial_path);
@@ -453,8 +459,12 @@ static int http_execute_get(const char *initial_host, uint16_t initial_port,
             last_http_code = 0;
             last_err = 0;
 
-            if (net_hal_connect(cur_host, cur_port, timeout_ms, abort_flag, &sock, &last_err) != 0) {
-                net_hal_log("HTTP ERR", "connect(%s:%u) failed (errno=%d)", cur_host, (unsigned)cur_port, last_err);
+            int conn_rc = cur_tls
+                ? net_hal_connect_tls(cur_host, cur_port, timeout_ms, abort_flag, &sock, &last_err)
+                : net_hal_connect(cur_host, cur_port, timeout_ms, abort_flag, &sock, &last_err);
+            if (conn_rc != 0) {
+                net_hal_log("HTTP ERR", "connect(%s:%u, tls=%d) failed (errno=%d)",
+                            cur_host, (unsigned)cur_port, cur_tls ? 1 : 0, last_err);
                 retry_attempt = true;
                 break;
             }
@@ -625,20 +635,22 @@ static int http_execute_get(const char *initial_host, uint16_t initial_port,
                     break;
                 }
                 char next_host[128];
-                uint16_t next_port = 80;
+                uint16_t next_port = cur_port;
+                bool next_tls = cur_tls;
                 char next_path[512];
-                if (!parse_redirect_location(buf->data, hdr_end, cur_host, cur_port,
-                                             next_host, sizeof(next_host), &next_port,
+                if (!parse_redirect_location(buf->data, hdr_end, cur_host, cur_port, cur_tls,
+                                             next_host, sizeof(next_host), &next_port, &next_tls,
                                              next_path, sizeof(next_path))) {
-                    net_hal_log("HTTP ERR", "Rejected invalid/HTTPS redirect on HTTP %d", http_code);
+                    net_hal_log("HTTP ERR", "Rejected invalid redirect on HTTP %d", http_code);
                     retry_attempt = false;
                     break;
                 }
                 safe_copy_str(cur_host, sizeof(cur_host), next_host);
                 cur_port = next_port;
+                cur_tls = next_tls;
                 safe_copy_str(cur_path, sizeof(cur_path), next_path);
-                net_hal_log("HTTP", "Redirect %d -> http://%s:%u%s",
-                            http_code, cur_host, (unsigned)cur_port, cur_path);
+                net_hal_log("HTTP", "Redirect %d -> %s://%s:%u%s",
+                            http_code, cur_tls ? "https" : "http", cur_host, (unsigned)cur_port, cur_path);
                 continue;
             }
 
@@ -822,7 +834,7 @@ static int search_internal(const char *query,
     size_t body_len = 0;
     int http_code = 0;
 
-    if (http_execute_get(API_HOST, API_PORT, path, buf, abort_flag, track_sock,
+    if (http_execute_get(API_HOST, API_PORT, API_USE_TLS, path, buf, abort_flag, track_sock,
                          &body, &body_len, &http_code, out_errno) != 0) {
         return -1;
     }
@@ -1058,7 +1070,7 @@ static int fetch_album_internal(const char *release_id, const char *album_title,
     size_t body_len = 0;
     int http_code = 0;
 
-    if (http_execute_get(API_HOST, API_PORT, path, buf, abort_flag, track_sock,
+    if (http_execute_get(API_HOST, API_PORT, API_USE_TLS, path, buf, abort_flag, track_sock,
                          &body, &body_len, &http_code, out_errno) != 0) {
         return -1;
     }
@@ -1163,7 +1175,7 @@ static int fetch_artist_internal(const char *artist_id, const char *artist_name,
     size_t body_len = 0;
     int http_code = 0;
 
-    if (http_execute_get(API_HOST, API_PORT, path, buf, abort_flag, track_sock,
+    if (http_execute_get(API_HOST, API_PORT, API_USE_TLS, path, buf, abort_flag, track_sock,
                          &body, &body_len, &http_code, out_errno) != 0) {
         return -1;
     }
@@ -1203,7 +1215,7 @@ static int fetch_artist_internal(const char *artist_id, const char *artist_name,
                 if (cJSON_IsString(jid) && jid->valuestring) {
                     safe_copy_str(t->id, sizeof(t->id), jid->valuestring);
                 } else if (cJSON_IsNumber(jid)) {
-                    snprintf(t->id, sizeof(t->id), "%.0f", jid->valuedouble);
+                    snprintf(t->id, sizeof(t->id), "%llu", (unsigned long long)jid->valuedouble);
                 }
             }
 
@@ -1445,9 +1457,9 @@ int http_search_sync(const char *query, TrackMetadata *out_tracks, int max_track
 {
     init_sync_primitives();
     HttpRecvBuf tmp_buf = { NULL, 0, false };
-    AlbumMetadata tmp_albums[MAX_SEARCH_RESULTS];
-    ArtistMetadata tmp_artists[MAX_SEARCH_RESULTS];
-    PlaylistMetadata tmp_playlists[MAX_SEARCH_RESULTS];
+    static AlbumMetadata tmp_albums[MAX_SEARCH_RESULTS];
+    static ArtistMetadata tmp_artists[MAX_SEARCH_RESULTS];
+    static PlaylistMetadata tmp_playlists[MAX_SEARCH_RESULTS];
     int alb_cnt = 0, art_cnt = 0, pl_cnt = 0;
     volatile bool no_abort = false;
 

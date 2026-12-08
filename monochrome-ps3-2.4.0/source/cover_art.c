@@ -37,7 +37,7 @@
 #include "net_hal.h"
 
 #define DEFAULT_API_HOST       "tracks.monochrome.st"
-#define DEFAULT_API_PORT       80
+#define DEFAULT_API_PORT       443
 #define MAX_COVER_SIZE         (512 * 1024)
 #define COVER_RESIZE_W         256
 #define COVER_RESIZE_H         256
@@ -72,9 +72,9 @@ static bool s_cond_initialized = false;
 /* Static reusable 512 KB download buffer (worker thread only) */
 static uint8_t s_cover_dl_buf[MAX_COVER_SIZE];
 
-/* Dedicated UI double-buffered pixel staging (prevents Use-After-Free on LRU eviction) */
-static uint8_t s_ui_tex_buf[2][COVER_RESIZE_W * COVER_RESIZE_H * 4] __attribute__((aligned(16)));
-static int s_ui_tex_idx = 0;
+/* Pending UI-thread RSX VRAM upload (1-deep handoff from mono_cover -> main thread) */
+static uint8_t *s_staged_rgba = NULL;
+static char     s_staged_url[512] = "";
 
 static bool is_url_failed_locked(const char *url)
 {
@@ -106,7 +106,7 @@ static void close_cover_sock(int sock)
         s_active_sock = -1;
     }
     if (s_mutex_initialized) sysMutexUnlock(s_cover_mutex);
-    close(sock);
+    net_hal_close(sock);
 }
 
 /* ── libjpeg error manager ─────────────────────────────────────── */
@@ -144,6 +144,7 @@ static int cache_find_slot(const char *url)
 
 static int cache_lru_victim(void)
 {
+    if (!s_cache[0].ready) return 0;
     int victim = 0;
     uint32_t oldest = s_cache[0].last_access;
     for (int i = 1; i < MAX_COVER_CACHE; i++) {
@@ -158,16 +159,8 @@ static int cache_lru_victim(void)
 
 static void cache_free_entry(int idx)
 {
-    if (s_cache[idx].tex_og.data) {
-        free(s_cache[idx].tex_og.data);
-        s_cache[idx].tex_og.data = NULL;
-        s_cache[idx].tex_og.uploaded = false;
-    }
-    if (s_cache[idx].tex_1bit.data) {
-        free(s_cache[idx].tex_1bit.data);
-        s_cache[idx].tex_1bit.data = NULL;
-        s_cache[idx].tex_1bit.uploaded = false;
-    }
+    gfx_free_texture(&s_cache[idx].tex_og);
+    gfx_free_texture(&s_cache[idx].tex_1bit);
     s_cache[idx].ready = false;
     s_cache[idx].has_og = false;
     s_cache[idx].has_1bit = false;
@@ -209,6 +202,13 @@ static bool decode_jpeg_to_rgba(const uint8_t *jpeg_data, size_t jpeg_size,
     }
 
     cinfo.out_color_space = JCS_RGB;
+    if (cinfo.image_width > 1024 || cinfo.image_height > 1024) {
+        cinfo.scale_num = 1;
+        cinfo.scale_denom = 4;
+    } else if (cinfo.image_width > 512 || cinfo.image_height > 512) {
+        cinfo.scale_num = 1;
+        cinfo.scale_denom = 2;
+    }
     jpeg_start_decompress(&cinfo);
 
     *out_w = (int)cinfo.output_width;
@@ -246,21 +246,31 @@ static bool decode_jpeg_to_rgba(const uint8_t *jpeg_data, size_t jpeg_size,
     return true;
 }
 
-/* ── Redimensionar RGBA a 256x256 (simple box filter) ──────────── */
+/* ── Redimensionar RGBA a 256x256 (fixed-point, zero divisions in inner loop) ── */
 static uint8_t *resize_rgba(const uint8_t *src, int sw, int sh, int dw, int dh)
 {
     size_t size = (size_t)dw * (size_t)dh * 4u;
     uint8_t *dst = (uint8_t *)memalign(16, size);
     if (!dst) return NULL;
 
+    uint32_t step_x = ((uint32_t)sw << 16) / (uint32_t)dw;
+    uint32_t step_y = ((uint32_t)sh << 16) / (uint32_t)dh;
+    uint32_t sy_fp = 0;
+
     for (int y = 0; y < dh; y++) {
-        int sy = (y * sh) / dh;
+        int sy = (int)(sy_fp >> 16);
+        if (sy >= sh) sy = sh - 1;
+        const uint8_t *src_row = &src[(size_t)sy * (size_t)sw * 4u];
+        uint32_t *dp32 = (uint32_t *)&dst[(size_t)y * (size_t)dw * 4u];
+        const uint32_t *sp32 = (const uint32_t *)src_row;
+        uint32_t sx_fp = 0;
         for (int x = 0; x < dw; x++) {
-            int sx = (x * sw) / dw;
-            const uint8_t *sp = &src[(sy * sw + sx) * 4];
-            uint8_t *dp = &dst[(y * dw + x) * 4];
-            dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = sp[3];
+            int sx = (int)(sx_fp >> 16);
+            if (sx >= sw) sx = sw - 1;
+            dp32[x] = sp32[sx];
+            sx_fp += step_x;
         }
+        sy_fp += step_y;
     }
     return dst;
 }
@@ -313,19 +323,20 @@ static void download_one_cover(const char *orig_url)
     if (timeout_ms > 15000) timeout_ms = 15000;
 
     for (int hop = 0; hop <= COVER_MAX_REDIRECTS && s_worker_keep_running; hop++) {
-        /* Explicit scheme validation: NEVER silently downgrade https:// to HTTP port 80 */
+        bool use_tls = false;
+        const char *p = NULL;
         if (strncmp(cur_url, "https://", 8) == 0) {
-            net_hal_log("COVER", "[COVER ERROR] URL HTTPS rechazado (sin TLS backend; no se degrada a puerto 80): %s", cur_url);
-            mark_url_failed(orig_url);
-            return;
-        }
-        if (strncmp(cur_url, "http://", 7) != 0) {
+            use_tls = true;
+            p = cur_url + 8;
+        } else if (strncmp(cur_url, "http://", 7) == 0) {
+            use_tls = false;
+            p = cur_url + 7;
+        } else {
             net_hal_log("COVER", "[COVER ERROR] Esquema URL no soportado: %s", cur_url);
             mark_url_failed(orig_url);
             return;
         }
 
-        const char *p = cur_url + 7;
         const char *slash = strchr(p, '/');
         if (!slash) {
             net_hal_log("COVER", "[COVER ERROR] URL sin path: %s", cur_url);
@@ -334,7 +345,7 @@ static void download_one_cover(const char *orig_url)
         }
 
         char host[96] = DEFAULT_API_HOST;
-        uint16_t port = DEFAULT_API_PORT;
+        uint16_t port = use_tls ? 443 : 80;
         size_t host_len = (size_t)(slash - p);
         if (host_len == 0 || host_len >= sizeof(host)) {
             net_hal_log("COVER", "[COVER ERROR] Host invalido en URL: %s", cur_url);
@@ -361,8 +372,12 @@ static void download_one_cover(const char *orig_url)
 
         int sock = -1;
         int net_err = 0;
-        if (net_hal_connect(host, port, timeout_ms, &s_cover_abort, &sock, &net_err) != 0 || sock < 0) {
-            net_hal_log("COVER", "[COVER ERROR] net_hal_connect fallo a %s:%u (errno: %d)", host, (unsigned)port, net_err);
+        int conn_rc = use_tls
+            ? net_hal_connect_tls(host, port, timeout_ms, &s_cover_abort, &sock, &net_err)
+            : net_hal_connect(host, port, timeout_ms, &s_cover_abort, &sock, &net_err);
+        if (conn_rc != 0 || sock < 0) {
+            net_hal_log("COVER", "[COVER ERROR] net_hal_connect fallo a %s:%u (tls=%d, errno: %d)",
+                        host, (unsigned)port, use_tls ? 1 : 0, net_err);
             mark_url_failed(orig_url);
             return;
         }
@@ -370,7 +385,7 @@ static void download_one_cover(const char *orig_url)
         if (s_mutex_initialized) sysMutexLock(s_cover_mutex, 0);
         if (!s_worker_keep_running || s_cover_abort) {
             if (s_mutex_initialized) sysMutexUnlock(s_cover_mutex);
-            close(sock);
+            net_hal_close(sock);
             return;
         }
         s_active_sock = sock;
@@ -378,7 +393,7 @@ static void download_one_cover(const char *orig_url)
 
         char req[1024];
         snprintf(req, sizeof(req),
-                 "GET %s HTTP/1.1\r\n"
+                 "GET %s HTTP/1.0\r\n"
                  "Host: %s\r\n"
                  "User-Agent: Monochrome-PS3/2.4.0 (PSL1GHT)\r\n"
                  "Accept: image/jpeg, image/*, */*\r\n"
@@ -432,13 +447,13 @@ static void download_one_cover(const char *orig_url)
                 mark_url_failed(orig_url);
                 return;
             }
-            if (strncmp(loc, "https://", 8) == 0) {
-                net_hal_log("COVER", "[COVER ERROR] Redireccion a HTTPS rechazada (sin TLS): %s", loc);
-                mark_url_failed(orig_url);
-                return;
+            if (loc[0] == '/') {
+                snprintf(cur_url, sizeof(cur_url), "%s://%s:%u%s",
+                         use_tls ? "https" : "http", host, (unsigned)port, loc);
+            } else {
+                strncpy(cur_url, loc, sizeof(cur_url) - 1);
+                cur_url[sizeof(cur_url) - 1] = '\0';
             }
-            strncpy(cur_url, loc, sizeof(cur_url) - 1);
-            cur_url[sizeof(cur_url) - 1] = '\0';
             continue;
         }
 
@@ -532,39 +547,19 @@ static void download_one_cover(const char *orig_url)
         return;
     }
 
-    /* Guardar en caché (slot LRU o existente) bajo s_cover_mutex */
+    /* Hand off resized RGBA to UI thread for RSX VRAM upload (outside mutex work) */
     if (s_mutex_initialized) sysMutexLock(s_cover_mutex, 0);
-
-    int slot = cache_find_slot(orig_url);
-    if (slot < 0) slot = cache_lru_victim();
-    if (slot < 0) {
-        s_active_url[0] = '\0';
-        if (s_mutex_initialized) sysMutexUnlock(s_cover_mutex);
-        free(resized);
-        return;
+    if (s_staged_rgba) {
+        free(s_staged_rgba);
+        s_staged_rgba = NULL;
     }
-
-    cache_free_entry(slot);
-    strncpy(s_cache[slot].url, orig_url, sizeof(s_cache[slot].url) - 1);
-    s_cache[slot].url[sizeof(s_cache[slot].url) - 1] = '\0';
-    s_cache[slot].width = COVER_RESIZE_W;
-    s_cache[slot].height = COVER_RESIZE_H;
-    s_cache[slot].last_access = ++s_access_clock;
-
-    if (upload_texture(&s_cache[slot].tex_og, resized,
-                       COVER_RESIZE_W, COVER_RESIZE_H)) {
-        s_cache[slot].has_og = true;
-        net_hal_log("COVER", "[COVER OK] Textura OG subida: %s", orig_url);
-    }
-    s_cache[slot].has_1bit = false;
-    s_cache[slot].ready = s_cache[slot].has_og;
+    s_staged_rgba = resized;
+    strncpy(s_staged_url, orig_url, sizeof(s_staged_url) - 1);
+    s_staged_url[sizeof(s_staged_url) - 1] = '\0';
     s_active_url[0] = '\0';
-
     if (s_mutex_initialized) sysMutexUnlock(s_cover_mutex);
 
-    free(resized);
-
-    net_hal_log("COVER", "[COVER READY] Caratula cacheada: %s (slot %d)", orig_url, slot);
+    net_hal_log("COVER", "[COVER STAGED] Caratula lista para RSX: %s", orig_url);
 }
 
 static void cover_art_worker(void *arg)
@@ -641,7 +636,6 @@ void cover_art_init(void)
     s_active_sock = -1;
     s_failed_next = 0;
     s_access_clock = 0;
-    s_ui_tex_idx = 0;
     s_cover_mode = COVER_MODE_ORIGINAL;
 
     s_cover_abort = false;
@@ -756,24 +750,61 @@ bool cover_art_load(const char *url, CoverArtMode mode)
     return true;
 }
 
+void cover_art_process_uploads(void)
+{
+    uint8_t *rgba = NULL;
+    char url[512];
+    url[0] = '\0';
+
+    if (s_mutex_initialized) sysMutexLock(s_cover_mutex, 0);
+    if (s_staged_rgba) {
+        rgba = s_staged_rgba;
+        s_staged_rgba = NULL;
+        strncpy(url, s_staged_url, sizeof(url) - 1);
+        url[sizeof(url) - 1] = '\0';
+        s_staged_url[0] = '\0';
+    }
+    if (s_mutex_initialized) sysMutexUnlock(s_cover_mutex);
+
+    if (!rgba) return;
+
+    GfxTexture tmp_tex;
+    memset(&tmp_tex, 0, sizeof(tmp_tex));
+    bool uploaded = upload_texture(&tmp_tex, rgba, COVER_RESIZE_W, COVER_RESIZE_H);
+
+    if (s_mutex_initialized) sysMutexLock(s_cover_mutex, 0);
+    int slot = cache_find_slot(url);
+    if (slot < 0) slot = cache_lru_victim();
+    if (slot >= 0) {
+        cache_free_entry(slot);
+        strncpy(s_cache[slot].url, url, sizeof(s_cache[slot].url) - 1);
+        s_cache[slot].url[sizeof(s_cache[slot].url) - 1] = '\0';
+        s_cache[slot].width = COVER_RESIZE_W;
+        s_cache[slot].height = COVER_RESIZE_H;
+        s_cache[slot].last_access = ++s_access_clock;
+        if (uploaded) {
+            s_cache[slot].tex_og = tmp_tex;
+            s_cache[slot].has_og = true;
+            s_cache[slot].ready = true;
+        }
+    } else if (uploaded) {
+        gfx_free_texture(&tmp_tex);
+    }
+    if (s_mutex_initialized) sysMutexUnlock(s_cover_mutex);
+    free(rgba);
+}
+
 bool cover_art_get_texture(const char *url, GfxTexture *out)
 {
     if (!url || !out) return false;
 
     if (s_mutex_initialized) sysMutexLock(s_cover_mutex, 0);
     int slot = cache_find_slot(url);
-    if (slot >= 0 && s_cache[slot].ready && s_cache[slot].has_og && s_cache[slot].tex_og.data) {
-        size_t bytes = (size_t)s_cache[slot].tex_og.width * (size_t)s_cache[slot].tex_og.height * 4u;
-        if (bytes > 0 && bytes <= sizeof(s_ui_tex_buf[0])) {
-            s_cache[slot].last_access = ++s_access_clock;
-            uint8_t *ui_buf = s_ui_tex_buf[s_ui_tex_idx];
-            s_ui_tex_idx = (s_ui_tex_idx + 1) & 1;
-            memcpy(ui_buf, s_cache[slot].tex_og.data, bytes);
-            *out = s_cache[slot].tex_og;
-            out->data = ui_buf;
-            if (s_mutex_initialized) sysMutexUnlock(s_cover_mutex);
-            return true;
-        }
+    if (slot >= 0 && s_cache[slot].ready && s_cache[slot].has_og && s_cache[slot].tex_og.uploaded) {
+        s_cache[slot].last_access = ++s_access_clock;
+        *out = s_cache[slot].tex_og;
+        if (s_mutex_initialized) sysMutexUnlock(s_cover_mutex);
+        return true;
     }
     if (s_mutex_initialized) sysMutexUnlock(s_cover_mutex);
     return false;
