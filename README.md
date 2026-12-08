@@ -1,7 +1,7 @@
 # Monochrome PS3
 
 <p align="center">
-  <img src="monochrome-ps3-2.4.0/docs/banner.png" alt="Monochrome PS3 Tiny3D UI Banner" width="100%">
+  <img src="monochrome-ps3-2.4.0/docs/screenshots/settings.png" alt="Ajustes y diagnóstico de red en vivo" width="100%">
 </p>
 
 <p align="center">
@@ -29,25 +29,6 @@
 
 ---
 
-## Galería (Tiny3D v3)
-
-<p align="center">
-  <img src="monochrome-ps3-2.4.0/docs/screenshots/home.png" alt="Inicio y pista destacada" width="49%">
-  <img src="monochrome-ps3-2.4.0/docs/screenshots/search.png" alt="Buscador QWERTY y resultados" width="49%">
-</p>
-<p align="center">
-  <img src="monochrome-ps3-2.4.0/docs/screenshots/search_albums.png" alt="Filtro de pestañas L1/R1 en Álbumes" width="49%">
-  <img src="monochrome-ps3-2.4.0/docs/screenshots/playing.png" alt="Visualizador a pantalla completa" width="49%">
-</p>
-<p align="center">
-  <img src="monochrome-ps3-2.4.0/docs/screenshots/queue.png" alt="Cola de reproducción lateral" width="49%">
-  <img src="monochrome-ps3-2.4.0/docs/screenshots/library.png" alt="Biblioteca filtrada por pestañas" width="49%">
-</p>
-<p align="center">
-  <img src="monochrome-ps3-2.4.0/docs/screenshots/settings.png" alt="Ajustes y diagnóstico de red en vivo" width="75%">
-</p>
-
----
 
 ## Instalación en PlayStation 3
 
