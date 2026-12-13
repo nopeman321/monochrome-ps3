@@ -11,6 +11,10 @@
   <strong>Plataforma:</strong> PlayStation 3 (CFW / PS3HEN) &amp; RPCS3
 </p>
 
+<p align="center">
+  <a href="https://paypal.me/nopeman321"><img src="https://img.shields.io/badge/Donate-PayPal-00457C?logo=paypal&logoColor=white" alt="Donate via PayPal"></a>
+</p>
+
 **Monochrome PS3** es un reproductor nativo de música en streaming sin pérdida (*FLAC lossless*) diseñado desde cero para PlayStation 3, con interfaz acelerada por hardware (RSX / Tiny3D) y control completo desde el DualShock 3.
 
 > Proyecto fuente completo en [`monochrome-ps3-2.4.0/`](monochrome-ps3-2.4.0/) · Notas de lanzamiento en [`RELEASE_NOTES.md`](monochrome-ps3-2.4.0/RELEASE_NOTES.md)
