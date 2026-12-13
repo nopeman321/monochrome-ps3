@@ -2,6 +2,10 @@
 
 Cliente nativo de streaming musical **Lossless FLAC** para **PlayStation 3** desarrollado en C99 sobre **PSL1GHT v2**, con renderizado 2D 100% acelerado por hardware **RSX GPU** a **60 FPS** y transporte **TLS 1.2 (BearSSL)**.
 
+<p align="center">
+  <a href="https://paypal.me/nopeman321"><img src="https://img.shields.io/badge/Donate-PayPal-00457C?logo=paypal&logoColor=white" alt="Donate via PayPal"></a>
+</p>
+
 ## Características Principales (v3.0.0)
 
 - **Audio Lossless FLAC en Tiempo Real (`dr_flac` + `libaudio`):**
