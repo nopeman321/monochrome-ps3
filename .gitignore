@@ -1,0 +1,36 @@
+# Build artifacts
+build/
+*.o
+*.d
+*.elf
+*.self
+*.fake.self
+*.pkg
+*.apk
+*.map
+*.vpo
+*.fpo
+pkg/
+
+# Android / Gradle
+android-companion/.gradle/
+android-companion/app/build/
+android-companion/build/
+*.keystore
+*.jks
+local.properties
+
+# Logs, archives & scratch files
+*.log
+*.zip
+_audit_bundle/
+.superpowers/
+CONVERSACION_MONOCHROME_PS3.md
+monochrome_codigo_actual.md
+monochrome_logs_actuales.md
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

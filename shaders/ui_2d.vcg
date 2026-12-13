@@ -1,0 +1,22 @@
+/*
+ * Monochrome PS3 - RSX Hardware 2D Vertex Shader (NV40 Cg)
+ * Input: NDC Position [-1..1], RGBA Color [0..1], UV [0..1]
+ */
+
+struct v2f {
+    float4 pos : POSITION;
+    float4 col : COLOR0;
+    float2 uv  : TEXCOORD0;
+};
+
+v2f main(
+    float2 aPos : POSITION,
+    float4 aCol : COLOR0,
+    float2 aUV  : TEXCOORD0
+) {
+    v2f OUT;
+    OUT.pos = float4(aPos.x, aPos.y, 0.0f, 1.0f);
+    OUT.col = aCol;
+    OUT.uv  = aUV;
+    return OUT;
+}
