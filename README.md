@@ -1,55 +1,57 @@
+**English** | [Español](README.es.md) | [Português (Brasil)](README.pt-BR.md)
+
 # Monochrome PS3 — v3.0.0
 
-Cliente nativo de streaming musical **Lossless FLAC** para **PlayStation 3** desarrollado en C99 sobre **PSL1GHT v2**, con renderizado 2D 100% acelerado por hardware **RSX GPU** a **60 FPS** y transporte **TLS 1.2 (BearSSL)**.
+Native **Lossless FLAC** music streaming client for **PlayStation 3**, developed in C99 on **PSL1GHT v2**, with 100% hardware-accelerated 2D rendering on the **RSX GPU** at **60 FPS** and **TLS 1.2 (BearSSL)** transport.
 
 <p align="center">
   <a href="https://paypal.me/nopeman321"><img src="https://img.shields.io/badge/Donate-PayPal-00457C?logo=paypal&logoColor=white" alt="Donate via PayPal"></a>
 </p>
 
-## Características Principales (v3.0.0)
+## Key Features (v3.0.0)
 
-- **Audio Lossless FLAC en Tiempo Real (`dr_flac` + `libaudio`):**
-  - Anillo de streaming progresivo de **24 MB en XDR** + anillo SPSC lock-free de **12 s PCM** (`48 kHz` estéreo `float32`).
-  - **Passthrough Bit-Exact** para pistas nativas de `48 kHz` y resampler polifásico **Lanczos-Sinc (16 taps × 128 fases)** para `44.1 / 88.2 / 96 / 176.4 / 192 kHz`.
-  - **Seek Dual:** instantáneo en RAM (`<10 ms`) dentro de la ventana de 24 MB y seek por **HTTP `Range`** (`<1 s`) con validación **CRC-8** de frames FLAC para pistas Hi-Res `>24 MB`.
-  - **Caché Offline en HDD (`/dev_hdd0/tmp/monochrome/cache`):** cuota automática LRU de hasta 25 pistas / 512 MB, reproducible **100% sin conexión a internet** desde la pestaña *Caché Offline* de la Biblioteca.
-- **Renderizador 2D Hardware RSX (`librsx` + `cgcomp`):**
-  - Shaders NV40 compilados (`ui_2d.vpo` / `ui_2d.fpo`) con batching dinámico de hasta `65,536` vértices por frame y recorte hardware `rsxSetScissor`.
-  - Texturas de fondo, carátulas LRU (16 slots PNG/JPEG) y atlas tipográfico proporcional `512×256` EPX-AA alojados directamente en **RSX Local VRAM** con filtrado bilineal hardware.
-  - 4 modos de visualizador a 60 FPS: *Espectro 32 Barras*, *Malla Topográfica 3D*, *Anillo Radial de Frecuencia* y *Osciloscopio Vib-Ribbon*.
-- **Pila de Red Resiliente (`net_hal` + BearSSL 0.6):**
-  - Endpoint `https://apiv2.monochrome.st/default` con soporte de redirecciones `301/302/303/307/308`, `Transfer-Encoding: chunked`, **TLS 1.2 Session Resumption**, reutilización **HTTP/1.1 `Keep-Alive`** y sincronización automática de reloj vía cabecera HTTP `Date:`.
-- **Interfaz 10-Foot TV en Español, Inglés y Portugués:**
-  - Left Rail en modo overlay sin reflow, cuadrículas 2D de tarjetas editoriales, cola de reproducción editable de 64 pistas, biblioteca persistente en JSON (`library.json`) y configuración unificada atómica (`config.cfg`).
+- **Real-Time Lossless FLAC Audio (`dr_flac` + `libaudio`):**
+  - Progressive streaming ring buffer of **24 MB in XDR** + lock-free SPSC ring buffer of **12 s PCM** (`48 kHz` stereo `float32`).
+  - **Bit-Exact Passthrough** for native `48 kHz` tracks and **Lanczos-Sinc (16 taps × 128 phases)** polyphase resampler for `44.1 / 88.2 / 96 / 176.4 / 192 kHz`.
+  - **Dual Seek:** instant in RAM (`<10 ms`) within the 24 MB window and seek via **HTTP `Range`** (`<1 s`) with **CRC-8** validation of FLAC frames for Hi-Res tracks `>24 MB`.
+  - **Offline Cache on HDD (`/dev_hdd0/tmp/monochrome/cache`):** automatic LRU quota of up to 25 tracks / 512 MB, playable **100% without an internet connection** from the *Offline Cache* tab of the Library.
+- **RSX Hardware 2D Renderer (`librsx` + `cgcomp`):**
+  - Compiled NV40 shaders (`ui_2d.vpo` / `ui_2d.fpo`) with dynamic batching of up to `65,536` vertices per frame and hardware clipping via `rsxSetScissor`.
+  - Background textures, LRU cover art (16 PNG/JPEG slots) and a proportional `512×256` EPX-AA font atlas stored directly in **RSX Local VRAM** with hardware bilinear filtering.
+  - 4 visualizer modes at 60 FPS: *32-Band Spectrum*, *3D Topographic Mesh*, *Radial Frequency Ring* and *Vib-Ribbon Oscilloscope*.
+- **Resilient Network Stack (`net_hal` + BearSSL 0.6):**
+  - Endpoint `https://apiv2.monochrome.st/default` with support for `301/302/303/307/308` redirects, `Transfer-Encoding: chunked`, **TLS 1.2 Session Resumption**, **HTTP/1.1 `Keep-Alive`** reuse and automatic clock synchronization via the HTTP `Date:` header.
+- **10-Foot TV Interface in Spanish, English and Portuguese:**
+  - Overlay-mode Left Rail without reflow, 2D grids of editorial cards, editable 64-track playback queue, persistent JSON library (`library.json`) and unified atomic configuration (`config.cfg`).
 
-## Controles DualShock 3
+## DualShock 3 Controls
 
-| Botón / Stick | Acción Global / Contexto |
+| Button / Stick | Global Action / Context |
 |---|---|
-| **D-Pad / Stick Izquierdo** | Navegar listas, cuadrículas 2D (4 columnas) y teclado virtual (con repetición DAS/ARR) |
-| **Stick Derecho (Arriba / Abajo)** | Ajuste de volumen maestro en vivo con Toast HUD (`0%–100%`) |
-| **X (Cruz)** | Reproducir / Pausa / Abrir álbum, artista o playlist / Escribir tecla |
-| **O (Círculo)** | Volver a pantalla de origen / Abrir menú lateral (Left Rail) / Cerrar modal |
-| **Cuadrado** | Abrir/Cerrar Visualizador a pantalla completa / Borrar en teclado / Quitar pista en Cola |
-| **Triángulo** | Abrir/Cerrar Cola de reproducción / Insertar espacio en teclado |
-| **L1 / R1** | Cambiar pestaña superior (o pista anterior/siguiente dentro del Visualizador) |
-| **L2 / R2** | Retroceder / Avanzar posición en la pista (`L2` en Cola cambia modo *Repetir: OFF/TODOS/UNO*) |
-| **SELECT** | Marcar/Desmarcar pista como Favorita (`[ * FAV ]`) / Reabrir teclado en Búsqueda / Vaciar Cola |
-| **START** | Ejecutar búsqueda (en teclado) / Alternar Play-Pausa |
+| **D-Pad / Left Stick** | Navigate lists, 2D grids (4 columns) and virtual keyboard (with DAS/ARR repeat) |
+| **Right Stick (Up / Down)** | Live master volume adjustment with Toast HUD (`0%–100%`) |
+| **X (Cross)** | Play / Pause / Open album, artist or playlist / Type key |
+| **O (Circle)** | Return to previous screen / Open side menu (Left Rail) / Close modal |
+| **Square** | Open/Close full-screen Visualizer / Delete in keyboard / Remove track from Queue |
+| **Triangle** | Open/Close Playback Queue / Insert space in keyboard |
+| **L1 / R1** | Switch top tab (or previous/next track inside the Visualizer) |
+| **L2 / R2** | Rewind / Fast-forward track position (`L2` in Queue changes *Repeat: OFF/ALL/ONE* mode) |
+| **SELECT** | Mark/Unmark track as Favorite (`[ * FAV ]`) / Reopen keyboard in Search / Empty Queue |
+| **START** | Run search (in keyboard) / Toggle Play-Pause |
 
-## Activación de Sesión (QR + App Companion Android)
+## Session Activation (QR + Android Companion App)
 
-- **Emparejamiento por QR en red local (`session_pairing`):** Tras la pantalla inicial, Monochrome PS3 muestra un código QR y levanta un servidor HTTP local en la PS3 para recibir de forma directa el token de sesión (`playback-session`) sin escribir en consola.
-- **App Companion para Android (`android-companion/`):** Aplicación nativa en Kotlin (`minSdk 24` / Android 7.0+) con escáner QR integrado (`ZXing`) y `WebView` de `https://monochrome.st` que detecta automáticamente el token al iniciar reproducción y lo envía a la PS3 por LAN.
+- **Local-Network QR Pairing (`session_pairing`):** After the initial screen, Monochrome PS3 displays a QR code and starts a local HTTP server on the PS3 to receive the session token (`playback-session`) directly without typing on the console.
+- **Android Companion App (`android-companion/`):** Native Kotlin application (`minSdk 24` / Android 7.0+) with built-in QR scanner (`ZXing`) and a `WebView` for `https://monochrome.st` that automatically detects the token when playback starts and sends it to the PS3 over the LAN.
 
-## Compilación (Docker `ps3dev` / PSL1GHT v2)
+## Building (Docker `ps3dev` / PSL1GHT v2)
 
 ```bash
 docker run --rm -v "$PWD":/src -w /src usm-ps3dev:cg make clean pkg
 ```
 
-El paquete instalable para PS3 (HEN / CFW / RPCS3) se genera en `monochrome_ps3.pkg` (Title ID: `MONO00024`, Categoría XMB: `AM`).
+The installable PS3 package (HEN / CFW / RPCS3) is generated as `monochrome_ps3.pkg` (Title ID: `MONO00024`, XMB Category: `AM`).
 
-## Apoyar el proyecto
+## Support the Project
 
-Si este proyecto te resulta útil, puedes apoyar su desarrollo aquí: https://paypal.me/nopeman321
+If you find this project useful, you can support its development here: https://paypal.me/nopeman321
